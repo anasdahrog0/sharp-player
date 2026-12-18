@@ -25,6 +25,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -32,9 +40,15 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -63,6 +77,12 @@ object WhisperNative {
 }
 
 private data class VoiceCue(val startMs: Long, val endMs: Long, val text: String)
+
+/** Transcription result; [lang] is whisper's detected source language (offline only). */
+private data class Transcribed(
+    val lang: String?,
+    val segments: List<Triple<Long, Long, String>>,
+)
 
 /**
  * Sharp Player voice translation: audio windows from the playing video are
@@ -150,6 +170,24 @@ private suspend fun runVoiceEngine(
     onStatus: (String) -> Unit,
     onCues: (List<VoiceCue>) -> Unit,
     onReset: () -> Unit,
+) = coroutineScope {
+    if (offline) {
+        // One-time ML Kit model downloads (en/fr/pt -> Arabic) run alongside
+        // the whisper model download/transcription instead of blocking it.
+        launch(Dispatchers.IO) { OfflineNeuralTranslator.preDownload(onStatus) }
+    }
+    runVoiceEngineInner(context, player, uri, key, offline, onStatus, onCues, onReset)
+}
+
+private suspend fun runVoiceEngineInner(
+    context: Context,
+    player: Player,
+    uri: Uri,
+    key: String,
+    offline: Boolean,
+    onStatus: (String) -> Unit,
+    onCues: (List<VoiceCue>) -> Unit,
+    onReset: () -> Unit,
 ) {
     var decoder: AudioWindowDecoder? = null
     var whisperHandle = 0L
@@ -191,8 +229,14 @@ private suspend fun runVoiceEngine(
             }
             val (startMs, samples16k) = window
             if (samples16k.size < 16_000) continue
-            val result = runCatching { if (offline) transcribeOffline(whisperHandle, samples16k) else transcribeWindow(key, samples16k) }
-            val segments = result.getOrElse { e ->
+            val result = runCatching {
+                if (offline) {
+                    transcribeOffline(whisperHandle, samples16k)
+                } else {
+                    Transcribed(null, transcribeWindow(key, samples16k))
+                }
+            }
+            val transcribed = result.getOrElse { e ->
                 onStatus(
                     when {
                         e.message?.contains("401") == true ->
@@ -205,12 +249,17 @@ private suspend fun runVoiceEngine(
                 delay(if (e.message?.contains("429") == true) 30_000 else 5_000)
                 null
             } ?: continue
+            val segments = transcribed.segments
             if (segments.isEmpty()) {
                 onStatus("")
                 continue
             }
             val arabic = if (offline) {
-                segments.map { translateCue(context, it.third, TranslationMode.OFFLINE) }
+                segments.map {
+                    OfflineNeuralTranslator.translateToArabic(
+                        context, it.third, transcribed.lang, onStatus,
+                    )
+                }
             } else {
                 translateSegments(context, key, segments.map { it.third })
             }
@@ -482,46 +531,178 @@ private class AudioWindowDecoder(context: Context, uri: Uri) {
     }
 }
 
-private fun transcribeOffline(handle: Long, samples16k: FloatArray): List<Triple<Long, Long, String>> {
+private fun transcribeOffline(handle: Long, samples16k: FloatArray): Transcribed {
     val raw = WhisperNative.nativeTranscribe(handle, samples16k)
-    return raw.lineSequence().mapNotNull { line ->
+    var lang: String? = null
+    val segments = raw.lineSequence().mapNotNull { line ->
+        if (line.startsWith("lang\t")) {
+            lang = line.removePrefix("lang\t").trim().ifBlank { null }
+            return@mapNotNull null
+        }
         val parts = line.split("\t", limit = 3)
         if (parts.size < 3) null
         else Triple(parts[0].toLongOrNull() ?: 0L, parts[1].toLongOrNull() ?: 0L, parts[2].trim())
             .takeIf { it.third.isNotEmpty() }
     }.toList()
+    return Transcribed(lang, segments)
 }
 
-/** Downloads the multilingual whisper tiny q5_1 model (~32 MB) once. */
+// Multilingual whisper base q5_1 (~60 MB): much stronger than tiny,
+// especially French/Portuguese, while still keeping up on a Helio P60.
+// (small q5_1 is ~190 MB and measured ~33 s per window on newer Helio-class
+// phones, so it would fall steadily behind playback on the OPPO F7.)
+private const val WHISPER_MODEL_FILE = "ggml-base-q5_1.bin"
+private const val WHISPER_MODEL_MIN_BYTES = 55_000_000L
+
+/** Downloads the multilingual whisper base q5_1 model (~60 MB) once. */
 private fun ensureWhisperModel(context: Context, onStatus: (String) -> Unit): File? {
-    val file = File(context.filesDir, "ggml-tiny-q5_1.bin")
-    if (file.exists() && file.length() > 30_000_000) return file
+    // Migration: the old tiny model is no longer used; reclaim its space.
+    File(context.filesDir, "ggml-tiny-q5_1.bin").delete()
+    File(context.filesDir, "ggml-tiny-q5_1.bin.tmp").delete()
+    val file = File(context.filesDir, WHISPER_MODEL_FILE)
+    if (file.exists() && file.length() > WHISPER_MODEL_MIN_BYTES) return file
+    file.delete() // incomplete/corrupt copy must never be treated as valid
     return runCatching {
         val connection = URL(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$WHISPER_MODEL_FILE",
         ).openConnection() as HttpURLConnection
         connection.connectTimeout = 15_000
         connection.readTimeout = 60_000
         connection.setRequestProperty("User-Agent", "SharpPlayer/1.0")
         val total = connection.contentLengthLong
-        val tmp = File(context.filesDir, "ggml-tiny-q5_1.bin.tmp")
-        connection.inputStream.use { input ->
-            tmp.outputStream().use { output ->
-                val buffer = ByteArray(64 * 1024)
-                var done = 0L
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    done += read
-                    if (total > 0) {
-                        onStatus("تنزيل موديل الترجمة بدون إنترنت: ${done * 100 / total}%")
+        val tmp = File(context.filesDir, "$WHISPER_MODEL_FILE.tmp")
+        tmp.delete()
+        try {
+            connection.inputStream.use { input ->
+                tmp.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var done = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        done += read
+                        if (total > 0) {
+                            onStatus(
+                                "تنزيل موديل الصوت الأقوى (60 ميجا) مرة واحدة: " +
+                                    "${done * 100 / total}%",
+                            )
+                        }
                     }
                 }
             }
+            check(tmp.length() > WHISPER_MODEL_MIN_BYTES) { "model download incomplete" }
+            check(total <= 0 || tmp.length() == total) { "model download truncated" }
+            check(tmp.renameTo(file)) { "model install failed" }
+            file
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
         }
-        check(tmp.length() > 30_000_000) { "model download incomplete" }
-        tmp.renameTo(file)
-        file
     }.getOrNull()
+}
+
+private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
+    addOnSuccessListener { if (cont.isActive) cont.resume(it) }
+    addOnFailureListener { if (cont.isActive) cont.resumeWithException(it) }
+    addOnCanceledListener { cont.cancel() }
+}
+
+/**
+ * Real on-device neural translation to Arabic via ML Kit Translate.
+ * Each language model (~30 MB) downloads once while online, then works
+ * fully offline. Falls back to the bundled dictionary/cache if a model
+ * is unavailable, so something still shows.
+ */
+private object OfflineNeuralTranslator {
+    private val translators = mutableMapOf<String, Translator>()
+    private val ready = mutableSetOf<String>()
+    @Volatile private var warnedMissingModel = false
+
+    private fun translatorFor(sourceLang: String): Translator =
+        synchronized(translators) {
+            translators.getOrPut(sourceLang) {
+                Translation.getClient(
+                    TranslatorOptions.Builder()
+                        .setSourceLanguage(sourceLang)
+                        .setTargetLanguage(TranslateLanguage.ARABIC)
+                        .build(),
+                )
+            }
+        }
+
+    private suspend fun isDownloaded(lang: String): Boolean = runCatching {
+        RemoteModelManager.getInstance()
+            .isModelDownloaded(TranslateRemoteModel.Builder(lang).build())
+            .awaitTask()
+    }.getOrDefault(false)
+
+    /** Ensures source + Arabic models exist; downloads them if online. */
+    private suspend fun ensureModels(sourceLang: String, onStatus: (String) -> Unit): Boolean {
+        if (sourceLang in ready) return true
+        val missing = !isDownloaded(sourceLang) || !isDownloaded(TranslateLanguage.ARABIC)
+        if (missing) {
+            onStatus("تنزيل موديل الترجمة للعربي (30 ميجا) مرة واحدة وانت متصل بالنت…")
+        }
+        val ok = withTimeoutOrNull(180_000) {
+            runCatching {
+                translatorFor(sourceLang)
+                    .downloadModelIfNeeded(DownloadConditions.Builder().build())
+                    .awaitTask()
+                true
+            }.getOrDefault(false)
+        } ?: false
+        if (ok) ready.add(sourceLang)
+        return ok
+    }
+
+    /** Pre-downloads en/fr/pt -> Arabic models in the background, once. */
+    suspend fun preDownload(onStatus: (String) -> Unit) {
+        for (lang in listOf(
+            TranslateLanguage.ENGLISH,
+            TranslateLanguage.FRENCH,
+            TranslateLanguage.PORTUGUESE,
+        )) {
+            if (lang !in ready && (!isDownloaded(lang) || !isDownloaded(TranslateLanguage.ARABIC))) {
+                ensureModels(lang, onStatus)
+            } else {
+                ready.add(lang)
+            }
+        }
+    }
+
+    suspend fun translateToArabic(
+        context: Context,
+        text: String,
+        whisperLang: String?,
+        onStatus: (String) -> Unit,
+    ): String {
+        val clean = text.trim()
+        if (clean.isEmpty()) return ""
+        // Prefer whisper's detected language; fall back to text detection.
+        val detected = whisperLang?.let { TranslateLanguage.fromLanguageTag(it) }
+            ?: TranslateLanguage.fromLanguageTag(detectLanguage(clean))
+            ?: TranslateLanguage.ENGLISH
+        if (detected == TranslateLanguage.ARABIC) return clean
+
+        val cache = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cacheKey = "mlkit_${detected}_${clean.hashCode()}"
+        cache.getString(cacheKey, null)?.let { return it }
+
+        if (ensureModels(detected, onStatus)) {
+            val translated = withTimeoutOrNull(30_000) {
+                runCatching { translatorFor(detected).translate(clean).awaitTask() }
+                    .getOrNull()
+            }
+            if (!translated.isNullOrBlank()) {
+                cache.edit().putString(cacheKey, translated).apply()
+                return translated
+            }
+        } else if (!warnedMissingModel) {
+            warnedMissingModel = true
+            onStatus("موديل الترجمة للعربي محتاج تنزيل مرة واحدة وانت متصل بالنت، هستخدم القاموس مؤقتاً")
+        }
+        // Fallback: cached results + bundled dictionary, so something shows.
+        return translateCue(context, clean, TranslationMode.OFFLINE)
+    }
 }

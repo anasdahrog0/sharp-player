@@ -90,6 +90,9 @@ dependencies {
     implementation(libs.github.anilbeesetti.nextlib.media3ext)
     implementation(libs.github.anilbeesetti.nextlib.mediainfo)
 
+    // On-device neural translation (offline voice mode -> Arabic)
+    implementation(libs.google.mlkit.translate)
+
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.guava)
 
