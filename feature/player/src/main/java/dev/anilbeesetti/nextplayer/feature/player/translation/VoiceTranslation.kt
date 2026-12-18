@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
@@ -54,6 +55,13 @@ object GroqKeyStore {
     }
 }
 
+object WhisperNative {
+    init { System.loadLibrary("sharpwhisper") }
+    external fun nativeInit(modelPath: String): Long
+    external fun nativeTranscribe(handle: Long, samples: FloatArray): String
+    external fun nativeFree(handle: Long)
+}
+
 private data class VoiceCue(val startMs: Long, val endMs: Long, val text: String)
 
 /**
@@ -68,7 +76,7 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     remember { TranslationModeStore.init(context) }
     val mode = TranslationModeStore.mode
-    if (mode != TranslationMode.VOICE) return
+    if (mode != TranslationMode.VOICE && mode != TranslationMode.VOICE_OFFLINE) return
 
     val uri = player.currentMediaItem?.localConfiguration?.uri
     var status by remember(uri) { mutableStateOf("") }
@@ -81,12 +89,12 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
             return@LaunchedEffect
         }
         val key = GroqKeyStore.get(context)
-        if (key.isBlank()) {
+        if (mode == TranslationMode.VOICE && key.isBlank()) {
             status = "ترجمة الصوت: حط مفتاح Groq المجاني من زرار CC"
             return@LaunchedEffect
         }
         withContext(Dispatchers.IO) {
-            runVoiceEngine(context, player, uri, key,
+            runVoiceEngine(context, player, uri, key, offline = mode == TranslationMode.VOICE_OFFLINE,
                 onStatus = { status = it },
                 onCues = { new -> cues = (cues + new).takeLast(60) },
                 onReset = { cues = emptyList() },
@@ -138,12 +146,26 @@ private suspend fun runVoiceEngine(
     player: Player,
     uri: Uri,
     key: String,
+    offline: Boolean,
     onStatus: (String) -> Unit,
     onCues: (List<VoiceCue>) -> Unit,
     onReset: () -> Unit,
 ) {
     var decoder: AudioWindowDecoder? = null
+    var whisperHandle = 0L
     try {
+        if (offline) {
+            val model = ensureWhisperModel(context, onStatus) ?: run {
+                onStatus("ترجمة الصوت بدون إنترنت: نزّل الموديل مرة واحدة وانت متصل بالنت")
+                return
+            }
+            onStatus("ترجمة الصوت بدون إنترنت: جارٍ تجهيز الموديل…")
+            whisperHandle = WhisperNative.nativeInit(model.absolutePath)
+            if (whisperHandle == 0L) {
+                onStatus("ترجمة الصوت بدون إنترنت: الموديل ما اشتغلش على الجهاز")
+                return
+            }
+        }
         while (true) {
             val pos = withContext(Dispatchers.Main) { player.currentPosition }
             val dec = decoder ?: AudioWindowDecoder(context, uri).also {
@@ -161,15 +183,15 @@ private suspend fun runVoiceEngine(
                 delay(2_000)
                 continue
             }
-            onStatus("ترجمة الصوت: جارٍ الاستماع والترجمة بموديل Whisper…")
-            val window = dec.readWindow(WINDOW_MS) ?: run {
+            onStatus(if (offline) "ترجمة الصوت بدون إنترنت: جارٍ الاستماع والترجمة على الجهاز…" else "ترجمة الصوت: جارٍ الاستماع والترجمة بموديل Whisper القوي…")
+            val window = dec.readWindow(if (offline) 12_000L else WINDOW_MS) ?: run {
                 onStatus("")
                 delay(3_000)
                 continue
             }
             val (startMs, samples16k) = window
             if (samples16k.size < 16_000) continue
-            val result = runCatching { transcribeWindow(key, samples16k) }
+            val result = runCatching { if (offline) transcribeOffline(whisperHandle, samples16k) else transcribeWindow(key, samples16k) }
             val segments = result.getOrElse { e ->
                 onStatus(
                     when {
@@ -187,7 +209,11 @@ private suspend fun runVoiceEngine(
                 onStatus("")
                 continue
             }
-            val arabic = translateSegments(context, key, segments.map { it.third })
+            val arabic = if (offline) {
+                segments.map { translateCue(context, it.third, TranslationMode.OFFLINE) }
+            } else {
+                translateSegments(context, key, segments.map { it.third })
+            }
             onCues(
                 segments.mapIndexed { i, (s, e, _) ->
                     VoiceCue(startMs + s, startMs + e, arabic.getOrElse(i) { "" })
@@ -196,6 +222,7 @@ private suspend fun runVoiceEngine(
             onStatus("")
         }
     } finally {
+        if (whisperHandle != 0L) WhisperNative.nativeFree(whisperHandle)
         decoder?.release()
     }
 }
@@ -453,4 +480,48 @@ private class AudioWindowDecoder(context: Context, uri: Uri) {
         runCatching { codec?.release() }
         runCatching { extractor.release() }
     }
+}
+
+private fun transcribeOffline(handle: Long, samples16k: FloatArray): List<Triple<Long, Long, String>> {
+    val raw = WhisperNative.nativeTranscribe(handle, samples16k)
+    return raw.lineSequence().mapNotNull { line ->
+        val parts = line.split("\t", limit = 3)
+        if (parts.size < 3) null
+        else Triple(parts[0].toLongOrNull() ?: 0L, parts[1].toLongOrNull() ?: 0L, parts[2].trim())
+            .takeIf { it.third.isNotEmpty() }
+    }.toList()
+}
+
+/** Downloads the multilingual whisper tiny q5_1 model (~32 MB) once. */
+private fun ensureWhisperModel(context: Context, onStatus: (String) -> Unit): File? {
+    val file = File(context.filesDir, "ggml-tiny-q5_1.bin")
+    if (file.exists() && file.length() > 30_000_000) return file
+    return runCatching {
+        val connection = URL(
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+        ).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 60_000
+        connection.setRequestProperty("User-Agent", "SharpPlayer/1.0")
+        val total = connection.contentLengthLong
+        val tmp = File(context.filesDir, "ggml-tiny-q5_1.bin.tmp")
+        connection.inputStream.use { input ->
+            tmp.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                var done = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    done += read
+                    if (total > 0) {
+                        onStatus("تنزيل موديل الترجمة بدون إنترنت: ${done * 100 / total}%")
+                    }
+                }
+            }
+        }
+        check(tmp.length() > 30_000_000) { "model download incomplete" }
+        tmp.renameTo(file)
+        file
+    }.getOrNull()
 }

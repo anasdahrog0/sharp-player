@@ -28,7 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-enum class TranslationMode { OFF, ONLINE, OFFLINE, VOICE }
+enum class TranslationMode { OFF, ONLINE, OFFLINE, VOICE, VOICE_OFFLINE }
 
 private const val PREFS = "sharp_player_translation"
 private const val KEY_MODE = "mode"

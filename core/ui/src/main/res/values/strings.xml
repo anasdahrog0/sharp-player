@@ -73,7 +73,8 @@
     <string name="sharp_translation_off">ترجمة: إيقاف</string>
     <string name="sharp_translation_online">ترجمة عبر الإنترنت</string>
     <string name="sharp_translation_offline">ترجمة بدون إنترنت</string>
-    <string name="sharp_translation_voice">ترجمة من الصوت (موديل قوي عبر الإنترنت)</string>
+    <string name="sharp_translation_voice">ترجمة صوت الفيديو عبر الإنترنت (موديل قوي)</string>
+    <string name="sharp_translation_voice_offline">ترجمة صوت الفيديو بدون إنترنت (موديل على الجهاز)</string>
     <string name="sharp_groq_key">مفتاح Groq المجاني</string>
     <string name="sharp_groq_key_hint">الصق المفتاح اللي بيبدأ بـ gsk_ من console.groq.com/keys</string>
     <string name="sharp_save">حفظ وتشغيل</string>

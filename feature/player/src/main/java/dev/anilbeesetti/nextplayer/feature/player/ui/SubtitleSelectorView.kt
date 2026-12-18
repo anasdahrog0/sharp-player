@@ -160,6 +160,14 @@ fun BoxScope.SubtitleSelectorView(
                     }
                 },
             )
+            RadioButtonRow(
+                selected = translationMode == TranslationMode.VOICE_OFFLINE,
+                text = stringResource(R.string.sharp_translation_voice_offline),
+                onClick = {
+                    TranslationModeStore.set(context, TranslationMode.VOICE_OFFLINE)
+                    onDismiss()
+                },
+            )
             TextButton(
                 onClick = {
                     groqKeyText = GroqKeyStore.get(context)
