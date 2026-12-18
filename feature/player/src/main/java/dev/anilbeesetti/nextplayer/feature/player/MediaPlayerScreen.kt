@@ -43,6 +43,7 @@ import dev.anilbeesetti.nextplayer.feature.player.state.rememberVideoZoomAndCont
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberVolumeAndBrightnessGestureState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberVolumeState
 import dev.anilbeesetti.nextplayer.feature.player.translation.SubtitleTranslationOverlay
+import dev.anilbeesetti.nextplayer.feature.player.translation.VoiceTranslationOverlay
 import dev.anilbeesetti.nextplayer.feature.player.ui.PlayerErrorDialogs
 import dev.anilbeesetti.nextplayer.feature.player.ui.PlayerGestures
 import dev.anilbeesetti.nextplayer.feature.player.ui.PlayerVerticalGestureIndicators
@@ -231,6 +232,7 @@ internal fun MediaPlayerContent(
         SubtitleTranslationOverlay(
             cuesState = cuesState,
         )
+        VoiceTranslationOverlay(player = player)
         MediaPlayerControls(
             player = player,
             state = state,

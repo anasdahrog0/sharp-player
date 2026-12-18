@@ -16,11 +16,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +51,7 @@ import dev.anilbeesetti.nextplayer.feature.player.state.SubtitleOptionsEvent
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberSubtitleOptionsState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberTracksState
 import dev.anilbeesetti.nextplayer.feature.player.translation.TranslationMode
+import dev.anilbeesetti.nextplayer.feature.player.translation.GroqKeyStore
 import dev.anilbeesetti.nextplayer.feature.player.translation.TranslationModeStore
 import kotlin.math.roundToLong
 import kotlinx.coroutines.coroutineScope
@@ -74,6 +78,8 @@ fun BoxScope.SubtitleSelectorView(
     )
     val context = LocalContext.current
     remember { TranslationModeStore.init(context) }
+    var showGroqKeyDialog by remember { mutableStateOf(false) }
+    var groqKeyText by remember { mutableStateOf("") }
 
     OverlayView(
         modifier = modifier,
@@ -141,6 +147,25 @@ fun BoxScope.SubtitleSelectorView(
                     onDismiss()
                 },
             )
+            RadioButtonRow(
+                selected = translationMode == TranslationMode.VOICE,
+                text = stringResource(R.string.sharp_translation_voice),
+                onClick = {
+                    if (GroqKeyStore.get(context).isBlank()) {
+                        groqKeyText = ""
+                        showGroqKeyDialog = true
+                    } else {
+                        TranslationModeStore.set(context, TranslationMode.VOICE)
+                        onDismiss()
+                    }
+                },
+            )
+            TextButton(
+                onClick = {
+                    groqKeyText = GroqKeyStore.get(context)
+                    showGroqKeyDialog = true
+                },
+            ) { Text(text = stringResource(R.string.sharp_groq_key)) }
             Spacer(modifier = Modifier.size(16.dp))
             FilledTonalButton(
                 modifier = Modifier.fillMaxWidth(),
@@ -160,6 +185,41 @@ fun BoxScope.SubtitleSelectorView(
                 onValueChange = { subtitleOptionsState.setSpeed(speed = it) },
             )
         }
+    }
+    if (showGroqKeyDialog) {
+        AlertDialog(
+            onDismissRequest = { showGroqKeyDialog = false },
+            title = { Text(text = stringResource(R.string.sharp_groq_key)) },
+            text = {
+                Column {
+                    Text(text = stringResource(R.string.sharp_groq_key_hint))
+                    Spacer(modifier = Modifier.size(12.dp))
+                    OutlinedTextField(
+                        value = groqKeyText,
+                        onValueChange = { groqKeyText = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        GroqKeyStore.set(context, groqKeyText)
+                        showGroqKeyDialog = false
+                        if (groqKeyText.isNotBlank()) {
+                            TranslationModeStore.set(context, TranslationMode.VOICE)
+                            onDismiss()
+                        }
+                    },
+                ) { Text(text = stringResource(R.string.sharp_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGroqKeyDialog = false }) {
+                    Text(text = stringResource(R.string.sharp_cancel))
+                }
+            },
+        )
     }
 }
 

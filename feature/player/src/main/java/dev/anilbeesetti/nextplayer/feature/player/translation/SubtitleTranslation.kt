@@ -28,7 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-enum class TranslationMode { OFF, ONLINE, OFFLINE }
+enum class TranslationMode { OFF, ONLINE, OFFLINE, VOICE }
 
 private const val PREFS = "sharp_player_translation"
 private const val KEY_MODE = "mode"
@@ -88,7 +88,7 @@ fun SubtitleTranslationOverlay(
     var translated by remember { mutableStateOf("") }
 
     LaunchedEffect(cueText, mode) {
-        if (mode == TranslationMode.OFF || cueText.isBlank()) {
+        if ((mode != TranslationMode.ONLINE && mode != TranslationMode.OFFLINE) || cueText.isBlank()) {
             translated = ""
             return@LaunchedEffect
         }
@@ -98,7 +98,7 @@ fun SubtitleTranslationOverlay(
     }
 
     Box(modifier.fillMaxSize()) {
-        if (mode != TranslationMode.OFF && translated.isNotBlank()) {
+        if ((mode == TranslationMode.ONLINE || mode == TranslationMode.OFFLINE) && translated.isNotBlank()) {
             Text(
                 text = translated,
                 color = Color(0xFFFFE082),
@@ -115,7 +115,7 @@ fun SubtitleTranslationOverlay(
     }
 }
 
-private fun translateCue(context: Context, text: String, mode: TranslationMode): String {
+internal fun translateCue(context: Context, text: String, mode: TranslationMode): String {
     val clean = text.replace(Regex("<[^>]+>"), "").trim()
     if (clean.isEmpty()) return ""
     val sourceLang = detectLanguage(clean)

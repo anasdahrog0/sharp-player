@@ -73,6 +73,11 @@
     <string name="sharp_translation_off">ترجمة: إيقاف</string>
     <string name="sharp_translation_online">ترجمة عبر الإنترنت</string>
     <string name="sharp_translation_offline">ترجمة بدون إنترنت</string>
+    <string name="sharp_translation_voice">ترجمة من الصوت (موديل قوي عبر الإنترنت)</string>
+    <string name="sharp_groq_key">مفتاح Groq المجاني</string>
+    <string name="sharp_groq_key_hint">الصق المفتاح اللي بيبدأ بـ gsk_ من console.groq.com/keys</string>
+    <string name="sharp_save">حفظ وتشغيل</string>
+    <string name="sharp_cancel">إلغاء</string>
     <string name="settings">Settings</string>
     <string name="history">History</string>
     <string name="size">Size</string>
