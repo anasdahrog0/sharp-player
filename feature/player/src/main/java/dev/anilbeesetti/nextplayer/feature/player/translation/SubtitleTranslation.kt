@@ -50,7 +50,12 @@ object TranslationModeStore {
         initialized = true
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         mode = runCatching {
-            TranslationMode.valueOf(prefs.getString(KEY_MODE, TranslationMode.OFF.name)!!)
+            // Written-subtitle translation modes were removed from the menu;
+            // migrate any stored value to OFF.
+            when (val stored = TranslationMode.valueOf(prefs.getString(KEY_MODE, TranslationMode.OFF.name)!!)) {
+                TranslationMode.ONLINE, TranslationMode.OFFLINE -> TranslationMode.OFF
+                else -> stored
+            }
         }.getOrDefault(TranslationMode.OFF)
     }
 

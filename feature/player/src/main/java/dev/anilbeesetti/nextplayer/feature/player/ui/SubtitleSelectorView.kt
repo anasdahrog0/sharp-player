@@ -132,22 +132,6 @@ fun BoxScope.SubtitleSelectorView(
                 },
             )
             RadioButtonRow(
-                selected = translationMode == TranslationMode.ONLINE,
-                text = stringResource(R.string.sharp_translation_online),
-                onClick = {
-                    TranslationModeStore.set(context, TranslationMode.ONLINE)
-                    onDismiss()
-                },
-            )
-            RadioButtonRow(
-                selected = translationMode == TranslationMode.OFFLINE,
-                text = stringResource(R.string.sharp_translation_offline),
-                onClick = {
-                    TranslationModeStore.set(context, TranslationMode.OFFLINE)
-                    onDismiss()
-                },
-            )
-            RadioButtonRow(
                 selected = translationMode == TranslationMode.VOICE,
                 text = stringResource(R.string.sharp_translation_voice),
                 onClick = {

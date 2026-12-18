@@ -23,7 +23,7 @@ Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_native
     jsize n = env->GetArrayLength(samples);
     jfloat *data = env->GetFloatArrayElements(samples, nullptr);
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-    params.n_threads = 4;
+    params.n_threads = 6;
     params.translate = false;
     params.language = nullptr; // auto-detect
     params.detect_language = false;
@@ -33,11 +33,25 @@ Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_native
     params.print_special = false;
     params.no_timestamps = false;
     params.suppress_blank = true;
+    params.suppress_nst = true;
+    params.no_context = true;
+    params.single_segment = false;
     params.temperature = 0.0f;
+    // Encoder context proportional to the window (1500 = 30 s) so a 12 s
+    // window does not pay for a fully padded 30 s encode on a Helio P60.
+    int audio_ctx = (int) (n / 16000.0 * 50.0) + 128;
+    if (audio_ctx < 384) audio_ctx = 384;
+    if (audio_ctx > 1500) audio_ctx = 1500;
+    params.audio_ctx = audio_ctx;
     int rc = whisper_full(ctx, params, data, n);
     env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
-    if (rc != 0) return env->NewStringUTF("");
+    if (rc != 0) return env->NewStringUTF("error\twhisper failed");
     std::string out;
+    // First line: detected source language, e.g. "lang\ten".
+    const char *lang = whisper_lang_str(whisper_full_lang_id(ctx));
+    out += "lang\t";
+    out += (lang != nullptr ? lang : "");
+    out += "\n";
     const int segments = whisper_full_n_segments(ctx);
     for (int i = 0; i < segments; ++i) {
         const char *text = whisper_full_get_segment_text(ctx, i);
