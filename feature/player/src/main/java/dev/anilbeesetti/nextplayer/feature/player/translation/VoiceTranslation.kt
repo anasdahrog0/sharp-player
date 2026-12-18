@@ -653,7 +653,7 @@ private object OfflineNeuralTranslator {
     }.getOrDefault(false)
 
     /** Ensures source + Arabic models exist; downloads them if online. */
-    private suspend fun ensureModels(sourceLang: String, onError: (String) -> Unit): Boolean {
+    private suspend fun ensureModels(sourceLang: String, timeoutMs: Long = 180_000): Boolean {
         if (sourceLang in ready) return true
         val ok = withTimeoutOrNull(timeoutMs) {
             runCatching {
@@ -668,7 +668,7 @@ private object OfflineNeuralTranslator {
     }
 
     /** Pre-downloads en/fr/pt -> Arabic models in the background, once. */
-    suspend fun preDownload(onError: (String) -> Unit) {
+    suspend fun preDownload() {
         for (lang in listOf(
             TranslateLanguage.ENGLISH,
             TranslateLanguage.FRENCH,
@@ -686,7 +686,6 @@ private object OfflineNeuralTranslator {
         context: Context,
         text: String,
         whisperLang: String?,
-        onError: (String) -> Unit,
     ): String {
         val clean = text.trim()
         if (clean.isEmpty()) return ""
