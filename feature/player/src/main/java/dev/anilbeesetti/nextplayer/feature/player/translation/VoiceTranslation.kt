@@ -576,7 +576,7 @@ private const val WHISPER_MODEL_FILE = "ggml-base-q5_1.bin"
 private const val WHISPER_MODEL_MIN_BYTES = 55_000_000L
 
 /** Downloads the multilingual whisper base q5_1 model (~60 MB) once. */
-private fun ensureWhisperModel(context: Context, onError: (String) -> Unit): File? {
+private fun ensureWhisperModel(context: Context): File? {
     // Migration: the old tiny model is no longer used; reclaim its space.
     File(context.filesDir, "ggml-tiny-q5_1.bin").delete()
     File(context.filesDir, "ggml-tiny-q5_1.bin.tmp").delete()
