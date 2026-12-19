@@ -102,7 +102,7 @@ private class ProviderException(
 object WhisperNative {
     init { System.loadLibrary("sharpwhisper") }
     external fun nativeInit(modelPath: String): Long
-    external fun nativeTranscribe(handle: Long, samples: FloatArray): String
+    external fun nativeTranscribe(handle: Long, samples: FloatArray, language: String?): String
     external fun nativeFree(handle: Long)
 }
 
@@ -287,6 +287,8 @@ private suspend fun runVoiceEngineInner(
 ) {
     var decoder: WindowDecoder? = null
     var preferFfmpeg = false
+    var lockedLang: String? = null
+    var offlineWindowMs = 8_000L
     var firstWindow = true
     var whisperHandle = 0L
     var lastPos = -1L
@@ -338,7 +340,7 @@ private suspend fun runVoiceEngineInner(
             }
             // First window is short in both modes so the first translation
             // appears after ~8 s of audio instead of waiting for 20 s.
-            val windowMs = if (offline || firstWindow) 8_000L else WINDOW_MS
+            val windowMs = if (offline) offlineWindowMs else if (firstWindow) 8_000L else WINDOW_MS
             val window = runCatching { dec.readWindow(windowMs) { pct -> if (firstWindow) onProgress(pct) } }.getOrElse { e ->
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 decoder?.release()
@@ -360,9 +362,24 @@ private suspend fun runVoiceEngineInner(
             }
             val (startMs, samples16k) = window
             if (samples16k.size < 16_000) continue
+            // Skip near-silent windows: saves device compute offline and
+            // provider quota online, and lets a lagging engine catch up.
+            var sumSq = 0.0
+            var peak = 0f
+            for (sample in samples16k) {
+                sumSq += sample * sample
+                val a = kotlin.math.abs(sample)
+                if (a > peak) peak = a
+            }
+            val rms = kotlin.math.sqrt(sumSq / samples16k.size)
+            if (rms < 0.0025 && peak < 0.02f) {
+                if (firstWindow) onProgress(null)
+                continue
+            }
+            val transcribeStartedAt = System.currentTimeMillis()
             val result = runCatching {
                 if (offline) {
-                    transcribeOffline(whisperHandle, samples16k)
+                    transcribeOffline(whisperHandle, samples16k, lockedLang)
                 } else {
                     Transcribed(null, transcribeOnline(deepgramKey, samples16k) { pct -> if (firstWindow) onProgress(pct) })
                 }
@@ -372,6 +389,19 @@ private suspend fun runVoiceEngineInner(
                 delay(if (e.message?.contains("429") == true) 30_000 else 5_000)
                 null
             } ?: continue
+            if (offline) {
+                if (lockedLang == null && !transcribed.lang.isNullOrBlank()) {
+                    lockedLang = transcribed.lang
+                }
+                // Adapt window length to this device's real speed so the
+                // offline model keeps up with playback on a Helio P60.
+                val tookMs = System.currentTimeMillis() - transcribeStartedAt
+                offlineWindowMs = when {
+                    tookMs > windowMs -> 5_000L
+                    tookMs < windowMs / 2 -> 8_000L
+                    else -> offlineWindowMs
+                }
+            }
             val segments = transcribed.segments
             if (segments.isEmpty()) continue
             firstWindow = false
@@ -918,8 +948,12 @@ private fun openWindowDecoder(context: Context, uri: Uri, preferFfmpeg: Boolean)
     throw DecodeException(lastError ?: "فك صوت الفيديو فشل")
 }
 
-private fun transcribeOffline(handle: Long, samples16k: FloatArray): Transcribed {
-    val raw = WhisperNative.nativeTranscribe(handle, samples16k)
+private fun transcribeOffline(
+    handle: Long,
+    samples16k: FloatArray,
+    lockedLang: String?,
+): Transcribed {
+    val raw = WhisperNative.nativeTranscribe(handle, samples16k, lockedLang)
     if (raw.startsWith("error\t")) error(raw.removePrefix("error\t").trim())
     var lang: String? = null
     val segments = raw.lineSequence().mapNotNull { line ->
@@ -935,10 +969,14 @@ private fun transcribeOffline(handle: Long, samples16k: FloatArray): Transcribed
     return Transcribed(lang, segments)
 }
 
-// Multilingual whisper base q5_1 (~60 MB): much stronger than tiny,
-// especially French/Portuguese, while still keeping up on a Helio P60.
-// (small q5_1 is ~190 MB and measured ~33 s per window on newer Helio-class
-// phones, so it would fall steadily behind playback on the OPPO F7.)
+// Multilingual whisper base q5_1 (~60 MB), flash attention, language
+// locked after first detection, silent windows skipped, window length
+// adapted to device speed. Alternatives were evaluated 2026-12-20:
+// SenseVoice (sherpa-onnx) covers only zh/yue/en/ja/ko, no French or
+// Portuguese; Parakeet TDT 0.6B v3 int8 is ~600 MB with ~770 MB peak RAM
+// on a Galaxy S24 Ultra and would risk OOM/lag on the Helio P60 OPPO F7;
+// whisper small q5_1 measured ~33 s per window on newer Helio-class
+// phones. Base remains the strongest model that keeps up here.
 private const val WHISPER_MODEL_FILE = "ggml-base-q5_1.bin"
 private const val WHISPER_MODEL_MIN_BYTES = 55_000_000L
 

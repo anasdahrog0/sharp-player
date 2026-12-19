@@ -10,6 +10,7 @@ Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_native
     const char *path = env->GetStringUTFChars(modelPath, nullptr);
     whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu = false;
+    cparams.flash_attn = true;
     whisper_context *ctx = whisper_init_from_file_with_params(path, cparams);
     env->ReleaseStringUTFChars(modelPath, path);
     return reinterpret_cast<jlong>(ctx);
@@ -17,7 +18,7 @@ Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_native
 
 JNIEXPORT jstring JNICALL
 Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_nativeTranscribe(
-        JNIEnv *env, jobject, jlong handle, jfloatArray samples) {
+        JNIEnv *env, jobject, jlong handle, jfloatArray samples, jstring language) {
     auto *ctx = reinterpret_cast<whisper_context *>(handle);
     if (ctx == nullptr) return env->NewStringUTF("");
     jsize n = env->GetArrayLength(samples);
@@ -25,7 +26,11 @@ Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_native
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.n_threads = 6;
     params.translate = false;
-    params.language = nullptr; // auto-detect
+    // Auto-detect on the first window, then lock to the detected language:
+    // re-detecting every window wastes time and can flip languages.
+    const char *lang_chars = language != nullptr
+        ? env->GetStringUTFChars(language, nullptr) : nullptr;
+    params.language = lang_chars; // nullptr = auto-detect
     params.detect_language = false;
     params.print_progress = false;
     params.print_realtime = false;
@@ -39,11 +44,12 @@ Java_dev_anilbeesetti_nextplayer_feature_player_translation_WhisperNative_native
     params.temperature = 0.0f;
     // Encoder context proportional to the window (1500 = 30 s) so a 12 s
     // window does not pay for a fully padded 30 s encode on a Helio P60.
-    int audio_ctx = (int) (n / 16000.0 * 50.0) + 128;
-    if (audio_ctx < 384) audio_ctx = 384;
+    int audio_ctx = (int) (n / 16000.0 * 50.0) + 64;
+    if (audio_ctx < 256) audio_ctx = 256;
     if (audio_ctx > 1500) audio_ctx = 1500;
     params.audio_ctx = audio_ctx;
     int rc = whisper_full(ctx, params, data, n);
+    if (lang_chars != nullptr) env->ReleaseStringUTFChars(language, lang_chars);
     env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
     if (rc != 0) return env->NewStringUTF("error\twhisper failed");
     std::string out;
