@@ -132,3 +132,18 @@ private fun AboutPreferencesScreenContent(
         }
     }
 }
+
+internal fun androidx.compose.ui.platform.UriHandler.openUriOrShowToast(
+    uri: String,
+    context: android.content.Context,
+) {
+    try {
+        openUri(uri = uri)
+    } catch (e: Exception) {
+        android.widget.Toast.makeText(
+            context,
+            context.getString(R.string.error_opening_link),
+            android.widget.Toast.LENGTH_SHORT,
+        ).show()
+    }
+}
