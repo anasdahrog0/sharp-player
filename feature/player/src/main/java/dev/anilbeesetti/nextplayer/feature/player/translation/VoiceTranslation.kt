@@ -27,7 +27,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioDecoder
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
@@ -38,6 +43,7 @@ import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
@@ -55,6 +61,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import javax.net.ssl.SSLException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -81,6 +88,34 @@ object GroqKeyStore {
         version++
     }
 }
+
+/** User-supplied Deepgram API key (alternative online provider). */
+object DeepgramKeyStore {
+    var version by mutableStateOf(0)
+        private set
+
+    fun get(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_DEEPGRAM, "").orEmpty().filterNot { it.isWhitespace() }
+
+    fun set(context: Context, key: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_DEEPGRAM, key.filterNot { it.isWhitespace() }).apply()
+        version++
+    }
+}
+
+private const val KEY_DEEPGRAM = "deepgram_api_key"
+
+/** Audio decoding failure with a user-readable Arabic reason. */
+private class DecodeException(message: String) : Exception(message)
+
+/** Online provider HTTP failure; message carries provider + code + detail. */
+private class ProviderException(
+    val provider: String,
+    val code: Int,
+    detail: String,
+) : Exception("$provider HTTP $code $detail")
 
 object WhisperNative {
     init { System.loadLibrary("sharpwhisper") }
@@ -127,7 +162,7 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
         uri = player.currentMediaItem?.localConfiguration?.uri
         onDispose { player.removeListener(listener) }
     }
-    val keyVersion = GroqKeyStore.version
+    val keyVersion = GroqKeyStore.version * 1000 + DeepgramKeyStore.version
     var errorNote by remember(uri, mode, keyVersion) { mutableStateOf("") }
     var cues by remember(uri, mode, keyVersion) { mutableStateOf<List<VoiceCue>>(emptyList()) }
     var shown by remember(uri, mode, keyVersion) { mutableStateOf("") }
@@ -135,15 +170,16 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
 
     LaunchedEffect(uri, mode, keyVersion) {
         val currentUri = uri ?: return@LaunchedEffect
-        val key = GroqKeyStore.get(context)
-        if (mode == TranslationMode.VOICE && key.isBlank()) {
-            errorNote = "حط مفتاح Groq المجاني من زرار الترجمة"
+        val groqKey = GroqKeyStore.get(context)
+        val deepgramKey = DeepgramKeyStore.get(context)
+        if (mode == TranslationMode.VOICE && groqKey.isBlank() && deepgramKey.isBlank()) {
+            errorNote = "حط مفتاح Groq أو Deepgram المجاني من زرار الترجمة"
             delay(12_000)
             errorNote = ""
             return@LaunchedEffect
         }
         withContext(Dispatchers.IO) {
-            runVoiceEngine(context, player, currentUri, key, offline = mode == TranslationMode.VOICE_OFFLINE,
+            runVoiceEngine(context, player, currentUri, groqKey, deepgramKey, offline = mode == TranslationMode.VOICE_OFFLINE,
                 onError = { msg ->
                     errorNote = msg
                 },
@@ -225,7 +261,8 @@ private suspend fun runVoiceEngine(
     context: Context,
     player: Player,
     uri: Uri,
-    key: String,
+    groqKey: String,
+    deepgramKey: String,
     offline: Boolean,
     onError: (String) -> Unit,
     onCues: (List<VoiceCue>) -> Unit,
@@ -236,20 +273,22 @@ private suspend fun runVoiceEngine(
         // the whisper model download/transcription instead of blocking it.
         launch(Dispatchers.IO) { OfflineNeuralTranslator.preDownload() }
     }
-    runVoiceEngineInner(context, player, uri, key, offline, onError, onCues, onReset)
+    runVoiceEngineInner(context, player, uri, groqKey, deepgramKey, offline, onError, onCues, onReset)
 }
 
 private suspend fun runVoiceEngineInner(
     context: Context,
     player: Player,
     uri: Uri,
-    key: String,
+    groqKey: String,
+    deepgramKey: String,
     offline: Boolean,
     onError: (String) -> Unit,
     onCues: (List<VoiceCue>) -> Unit,
     onReset: () -> Unit,
 ) {
-    var decoder: AudioWindowDecoder? = null
+    var decoder: WindowDecoder? = null
+    var preferFfmpeg = false
     var firstWindow = true
     var whisperHandle = 0L
     var lastPos = -1L
@@ -268,9 +307,17 @@ private suspend fun runVoiceEngineInner(
         }
         while (true) {
             val pos = withContext(Dispatchers.Main) { player.currentPosition }
-            val dec = decoder ?: AudioWindowDecoder(context, uri).also {
-                it.seekTo(pos)
-                decoder = it
+            val dec = decoder ?: run {
+                val opened = runCatching { openWindowDecoder(context, uri, preferFfmpeg) }
+                val d = opened.getOrElse { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    onError(e.message ?: "فك صوت الفيديو فشل (${e.javaClass.simpleName})")
+                    delay(8_000)
+                    null
+                } ?: continue
+                d.seekTo(pos)
+                decoder = d
+                d
             }
             // A real seek is a discontinuous jump in playback position;
             // merely lagging behind (slow on-device transcription) must not
@@ -296,10 +343,18 @@ private suspend fun runVoiceEngineInner(
             val windowMs = if (offline || firstWindow) 8_000L else WINDOW_MS
             val window = runCatching { dec.readWindow(windowMs) }.getOrElse { e ->
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                onError("مشكلة في فك صوت الفيديو، جرّب فيديو تاني")
                 decoder?.release()
                 decoder = null
-                delay(5_000)
+                if (!preferFfmpeg) {
+                    // MediaCodec path failed mid-stream: retry the same
+                    // video through the bundled FFmpeg decoder.
+                    preferFfmpeg = true
+                    onError("فك الصوت العادي وقف، بجرب فك بديل (FFmpeg)")
+                    delay(1_000)
+                } else {
+                    onError(e.message ?: "فك صوت الفيديو وقف (${e.javaClass.simpleName})")
+                    delay(8_000)
+                }
                 continue
             } ?: run {
                 delay(3_000)
@@ -311,7 +366,7 @@ private suspend fun runVoiceEngineInner(
                 if (offline) {
                     transcribeOffline(whisperHandle, samples16k)
                 } else {
-                    Transcribed(null, transcribeWindow(key, samples16k))
+                    Transcribed(null, transcribeOnline(groqKey, deepgramKey, samples16k))
                 }
             }
             val transcribed = result.getOrElse { e ->
@@ -329,7 +384,7 @@ private suspend fun runVoiceEngineInner(
                     )
                 }
             } else {
-                translateSegments(context, key, segments.map { it.third })
+                translateSegments(context, groqKey, segments.map { it.third })
             }
             onCues(
                 segments.mapIndexed { i, (s, e, _) ->
@@ -346,70 +401,138 @@ private suspend fun runVoiceEngineInner(
     }
 }
 
-/** Clear Arabic reason for a voice-translation failure. */
+/** Clear Arabic reason, with provider and code, for a voice failure. */
 private fun describeVoiceError(e: Throwable, offline: Boolean): String {
-    val msg = e.message.orEmpty()
+    if (e is DecodeException) return e.message.orEmpty()
+    if (e is ProviderException) {
+        val detail = e.message.orEmpty().substringAfter("HTTP ${e.code}").trim().take(90)
+        return when (e.code) {
+            401, 403 -> "${e.provider} رفض المفتاح (${e.code})، اتأكد من المفتاح من زرار الترجمة"
+            402, 429 -> "${e.provider}: خلص الرصيد المجاني أو حد الاستخدام (${e.code})"
+            400, 413, 415 -> "${e.provider} رفض الصوت (${e.code}) $detail"
+            in 500..599 -> "${e.provider} واقع مؤقتا (${e.code})، جرّب بعد شوية"
+            else -> "${e.provider} رد بخطأ (${e.code}) $detail"
+        }
+    }
     return when {
-        msg.contains("no audio track") -> "الفيديو ده مفيهوش مسار صوت"
-        e is UnknownHostException || e is ConnectException ->
-            "مفيش نت، اتأكد من الاتصال وجرّب تاني"
-        e is SocketTimeoutException -> "النت بطيء والموديل ما ردش، جرّب تاني"
-        msg.contains("401") || msg.contains("403") ->
-            "مفتاح Groq غير صالح، غيّره من زرار الترجمة"
-        msg.contains("429") -> "وصلت لحد الاستخدام المجاني مؤقتاً، استنى شوية"
-        offline -> "مشكلة في موديل الصوت على الجهاز"
-        msg.contains("HTTP 4") -> "الموديل رفض الطلب، اتأكد من مفتاح Groq"
-        msg.contains("HTTP 5") -> "خدمة الترجمة واقعة مؤقتاً، جرّب بعد شوية"
-        else -> "مشكلة في فك صوت الفيديو أو الاتصال بالموديل"
+        e is UnknownHostException -> "مفيش نت أو DNS واقف، اتأكد من الاتصال"
+        e is ConnectException -> "مش قادر أوصل للموديل، اتأكد من النت"
+        e is SocketTimeoutException -> "الموديل ما ردش في الوقت، النت بطيء"
+        e is SSLException -> "مشكلة أمان اتصال (SSL) مع الموديل: ${e.javaClass.simpleName}"
+        offline -> "مشكلة في موديل الصوت على الجهاز (${e.javaClass.simpleName})"
+        e is IOException -> "الاتصال بالموديل انقطع (${e.javaClass.simpleName})"
+        else -> "خطأ ترجمة غير متوقع (${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)})"
     }
 }
 
-/** Sends one WAV window to Groq Whisper large-v3; returns (startMs, endMs, text) segments. */
-private fun transcribeWindow(key: String, samples16k: FloatArray): List<Triple<Long, Long, String>> {
+/** POSTs bytes with a fixed length (no chunked encoding) and returns code+body. */
+private fun postBytes(
+    url: String,
+    headers: Map<String, String>,
+    contentType: String,
+    body: ByteArray,
+): Pair<Int, String> {
+    val connection = URL(url).openConnection() as HttpURLConnection
+    try {
+        connection.requestMethod = "POST"
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 45_000
+        connection.doOutput = true
+        connection.setFixedLengthStreamingMode(body.size)
+        connection.setRequestProperty("Content-Type", contentType)
+        connection.setRequestProperty("Accept", "application/json")
+        connection.setRequestProperty("User-Agent", "SharpPlayer/1.0 (Android)")
+        headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
+        connection.outputStream.use { it.write(body) }
+        val code = connection.responseCode
+        val text = (if (code in 200..299) connection.inputStream else connection.errorStream)
+            ?.bufferedReader()?.use { it.readText() }.orEmpty()
+        return code to text
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun providerError(provider: String, code: Int, body: String): ProviderException {
+    val detail = runCatching {
+        val json = JSONObject(body)
+        json.optJSONObject("error")?.optString("message")
+            ?: json.optString("err_msg").ifBlank { null }
+            ?: json.optString("message").ifBlank { null }
+            ?: body.take(120)
+    }.getOrDefault(body.take(120))
+    return ProviderException(provider, code, detail.orEmpty())
+}
+
+/**
+ * Online transcription: Deepgram Nova-3 when its key is set, otherwise
+ * Groq Whisper large-v3. One retry on transient network/server failures.
+ */
+private fun transcribeOnline(
+    groqKey: String,
+    deepgramKey: String,
+    samples16k: FloatArray,
+): List<Triple<Long, Long, String>> {
+    var lastError: Exception? = null
+    repeat(2) { attempt ->
+        try {
+            return if (deepgramKey.isNotBlank()) {
+                transcribeDeepgram(deepgramKey, samples16k)
+            } else {
+                transcribeGroq(groqKey, samples16k)
+            }
+        } catch (e: Exception) {
+            lastError = e
+            val transient = e is SocketTimeoutException || e is IOException ||
+                (e is ProviderException && e.code in 500..599)
+            if (!transient || attempt == 1) throw e
+            Thread.sleep(2_000)
+        }
+    }
+    throw lastError ?: IllegalStateException("transcription failed")
+}
+
+/** Groq Whisper large-v3, language auto-detect; (startMs, endMs, text) segments. */
+private fun transcribeGroq(key: String, samples16k: FloatArray): List<Triple<Long, Long, String>> {
     val wav = encodeWav16k(samples16k)
     val boundary = "SharpPlayerBoundary${System.nanoTime()}"
-    val connection = URL("https://api.groq.com/openai/v1/audio/transcriptions")
-        .openConnection() as HttpURLConnection
-    connection.requestMethod = "POST"
-    connection.connectTimeout = 15_000
-    connection.readTimeout = 60_000
-    connection.doOutput = true
-    connection.setRequestProperty("Authorization", "Bearer $key")
-    connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-    connection.outputStream.use { out ->
+    val body = ByteArrayOutputStream().apply {
         fun field(name: String, value: String) {
-            out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n".toByteArray())
+            write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n".toByteArray())
         }
         field("model", "whisper-large-v3")
         field("response_format", "verbose_json")
         field("temperature", "0")
-        out.write(
+        write(
             ("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; " +
                 "filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n").toByteArray(),
         )
-        out.write(wav)
-        out.write("\r\n--$boundary--\r\n".toByteArray())
-    }
-    val code = connection.responseCode
-    val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
-        ?.bufferedReader()?.use { it.readText() }.orEmpty()
-    if (code !in 200..299) error("Groq transcription HTTP $code: ${body.take(200)}")
-    val json = JSONObject(body)
+        write(wav)
+        write("\r\n--$boundary--\r\n".toByteArray())
+    }.toByteArray()
+    val (code, text) = postBytes(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        mapOf("Authorization" to "Bearer $key"),
+        "multipart/form-data; boundary=$boundary",
+        body,
+    )
+    if (code !in 200..299) throw providerError("Groq", code, text)
+    val json = JSONObject(text)
     val segments = json.optJSONArray("segments")
     if (segments == null || segments.length() == 0) {
-        val text = json.optString("text").trim()
-        return if (text.isEmpty()) emptyList() else listOf(Triple(0L, WINDOW_MS, text))
+        val transcript = json.optString("text").trim()
+        return if (transcript.isEmpty()) emptyList() else listOf(Triple(0L, WINDOW_MS, transcript))
     }
     return buildList {
         for (i in 0 until segments.length()) {
-            val s = segments.getJSONObject(i)
-            val text = s.optString("text").trim()
-            if (text.isNotEmpty()) {
+            val seg = segments.getJSONObject(i)
+            val segText = seg.optString("text").trim()
+            if (segText.isNotEmpty()) {
                 add(
                     Triple(
-                        (s.optDouble("start", 0.0) * 1000).toLong(),
-                        (s.optDouble("end", 0.0) * 1000).toLong(),
-                        text,
+                        (seg.optDouble("start", 0.0) * 1000).toLong(),
+                        (seg.optDouble("end", 0.0) * 1000).toLong(),
+                        segText,
                     ),
                 )
             }
@@ -417,8 +540,51 @@ private fun transcribeWindow(key: String, samples16k: FloatArray): List<Triple<L
     }
 }
 
+/**
+ * Deepgram Nova-3 pre-recorded API (developers.deepgram.com/docs/pre-recorded-audio):
+ * POST /v1/listen with Authorization: Token, raw WAV body, language=multi
+ * for auto-detection across languages, utterances for timed segments.
+ */
+private fun transcribeDeepgram(key: String, samples16k: FloatArray): List<Triple<Long, Long, String>> {
+    val wav = encodeWav16k(samples16k)
+    val (code, text) = postBytes(
+        "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&utterances=true",
+        mapOf("Authorization" to "Token $key"),
+        "audio/wav",
+        wav,
+    )
+    if (code !in 200..299) throw providerError("Deepgram", code, text)
+    val results = JSONObject(text).optJSONObject("results")
+    val utterances = results?.optJSONArray("utterances")
+    if (utterances != null && utterances.length() > 0) {
+        return buildList {
+            for (i in 0 until utterances.length()) {
+                val utt = utterances.getJSONObject(i)
+                val uttText = utt.optString("transcript").trim()
+                if (uttText.isNotEmpty()) {
+                    add(
+                        Triple(
+                            (utt.optDouble("start", 0.0) * 1000).toLong(),
+                            (utt.optDouble("end", 0.0) * 1000).toLong(),
+                            uttText,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    val alternative = results?.optJSONArray("channels")?.optJSONObject(0)
+        ?.optJSONArray("alternatives")?.optJSONObject(0)
+    val transcript = alternative?.optString("transcript")?.trim().orEmpty()
+    return if (transcript.isEmpty()) emptyList() else listOf(Triple(0L, WINDOW_MS, transcript))
+}
+
 /** Translates segment lines to Arabic with a strong LLM on the same Groq key. */
 private fun translateSegments(context: Context, key: String, lines: List<String>): List<String> {
+    if (key.isBlank()) {
+        // Deepgram-only setup: translate with the free online translator.
+        return lines.map { translateCue(context, it, TranslationMode.ONLINE) }
+    }
     val numbered = lines.mapIndexed { i, l -> "${i + 1}. $l" }.joinToString("\n")
     val llm = runCatching {
         val payload = JSONObject()
@@ -477,91 +643,59 @@ private fun encodeWav16k(samples: FloatArray): ByteArray {
     return out.toByteArray()
 }
 
-/** Decodes the video's audio track sequentially into mono float windows. */
-private class AudioWindowDecoder(context: Context, uri: Uri) {
-    private val extractor = MediaExtractor()
-    private var codec: MediaCodec? = null
-    private var sampleRate = 44_100
-    private var channels = 2
-    private var pcmFloat = false
-    var nextWindowStartMs: Long = 0
-        private set
+/**
+ * Decodes the video's audio track sequentially into mono float windows.
+ * Two paths: Android MediaCodec first, and the FFmpeg decoder bundled
+ * with the player (nextlib) as a fallback for codecs MediaCodec cannot
+ * handle on this device (AC3/EAC3/DTS/Opus/Vorbis/FLAC and friends).
+ */
+private interface WindowDecoder {
+    val nextWindowStartMs: Long
+    fun seekTo(positionMs: Long)
+    fun readWindow(durationMs: Long): Pair<Long, FloatArray>?
+    fun release()
+}
+
+private abstract class BaseWindowDecoder(
+    protected val extractor: MediaExtractor,
+    protected val mime: String,
+) : WindowDecoder {
+    protected var sampleRate = 44_100
+    protected var channels = 2
+    override var nextWindowStartMs: Long = 0
+        protected set
     private var pending = FloatArray(0)
     private var pendingStartMs: Long = 0
-    private var inputEos = false
-    private var outputEos = false
 
-    init {
-        extractor.setDataSource(context, uri, null)
-        var track = -1
-        for (i in 0 until extractor.trackCount) {
-            val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
-            if (mime.startsWith("audio/")) { track = i; break }
-        }
-        check(track >= 0) { "no audio track" }
-        extractor.selectTrack(track)
-        val format = extractor.getTrackFormat(track)
-        sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        codec = MediaCodec.createDecoderByType(mime).apply {
-            configure(format, null, null, 0)
-            start()
-        }
-    }
+    /** One decode cycle; returns true at end of stream. */
+    protected abstract fun pump(collected: ArrayList<Float>): Boolean
+    protected abstract fun flushDecoder()
 
-    fun seekTo(positionMs: Long) {
+    override fun seekTo(positionMs: Long) {
         extractor.seekTo(positionMs * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-        codec?.flush()
+        flushDecoder()
         pending = FloatArray(0)
         val landedMs = extractor.sampleTime / 1000
         pendingStartMs = if (landedMs >= 0) landedMs else positionMs
         nextWindowStartMs = pendingStartMs
-        inputEos = false
-        outputEos = false
     }
 
-    /** Returns (windowStartMs, mono samples resampled to 16 kHz), or null at end. */
-    fun readWindow(durationMs: Long): Pair<Long, FloatArray>? {
-        val needed = (sampleRate * durationMs / 1000).toInt()
+    override fun readWindow(durationMs: Long): Pair<Long, FloatArray>? {
+        val needed = (sampleRate * durationMs / 1000).toInt().coerceAtLeast(1)
         val collected = ArrayList<Float>(needed + sampleRate)
         pending.forEach { collected.add(it) }
         val windowStart = pendingStartMs
         pending = FloatArray(0)
-        val info = MediaCodec.BufferInfo()
-        val codec = codec ?: return null
-        while (collected.size < needed && !outputEos) {
-            if (!inputEos) {
-                val inIndex = codec.dequeueInputBuffer(10_000)
-                if (inIndex >= 0) {
-                    val buffer = codec.getInputBuffer(inIndex)!!
-                    val size = extractor.readSampleData(buffer, 0)
-                    if (size < 0) {
-                        codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inputEos = true
-                    } else {
-                        codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
-                        extractor.advance()
-                    }
-                }
-            }
-            val outIndex = codec.dequeueOutputBuffer(info, 10_000)
-            when {
-                outIndex >= 0 -> {
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputEos = true
-                    val buffer = codec.getOutputBuffer(outIndex)!!
-                    buffer.position(info.offset)
-                    buffer.limit(info.offset + info.size)
-                    appendMono(buffer, collected)
-                    codec.releaseOutputBuffer(outIndex, false)
-                }
-                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    val format = codec.outputFormat
-                    sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                    channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                    pcmFloat = format.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
-                        format.getInteger(MediaFormat.KEY_PCM_ENCODING) == 4 // ENCODING_PCM_FLOAT
-                }
+        var eos = false
+        var lastProgressAt = System.currentTimeMillis()
+        var lastSize = collected.size
+        while (collected.size < needed && !eos) {
+            eos = pump(collected)
+            if (collected.size != lastSize) {
+                lastSize = collected.size
+                lastProgressAt = System.currentTimeMillis()
+            } else if (System.currentTimeMillis() - lastProgressAt > 12_000) {
+                throw DecodeException("فك صوت الفيديو وقف ومبيتقدمش ($mime)")
             }
         }
         if (collected.isEmpty()) return null
@@ -578,31 +712,43 @@ private class AudioWindowDecoder(context: Context, uri: Uri) {
         return windowStart to resampleTo16k(windowSamples, sampleRate)
     }
 
-    private fun appendMono(buffer: ByteBuffer, out: ArrayList<Float>) {
+    /** Interleaved PCM of any common encoding -> mono floats. */
+    protected fun appendMonoPcm(buffer: ByteBuffer, pcmEncoding: Int, out: ArrayList<Float>) {
         buffer.order(ByteOrder.LITTLE_ENDIAN)
-        if (pcmFloat) {
-            val floats = buffer.asFloatBuffer()
-            var i = 0
-            while (i + channels <= floats.remaining()) {
-                var sum = 0f
-                for (c in 0 until channels) sum += floats.get(i + c)
-                out.add(sum / channels)
-                i += channels
+        val bytesPerSample = when (pcmEncoding) {
+            3 -> 1 // ENCODING_PCM_8BIT (unsigned)
+            21 -> 3 // ENCODING_PCM_24BIT_PACKED
+            22, 4 -> 4 // ENCODING_PCM_32BIT / ENCODING_PCM_FLOAT
+            else -> 2 // ENCODING_PCM_16BIT
+        }
+        val frameSize = bytesPerSample * channels
+        if (frameSize <= 0) return
+        var offset = buffer.position()
+        val limit = buffer.limit()
+        while (offset + frameSize <= limit) {
+            var sum = 0f
+            for (c in 0 until channels) {
+                val o = offset + c * bytesPerSample
+                sum += when (pcmEncoding) {
+                    3 -> ((buffer.get(o).toInt() and 0xFF) - 128) / 128f
+                    21 -> {
+                        val v = (buffer.get(o).toInt() and 0xFF) or
+                            ((buffer.get(o + 1).toInt() and 0xFF) shl 8) or
+                            (buffer.get(o + 2).toInt() shl 16)
+                        v / 8_388_608f
+                    }
+                    22 -> buffer.getInt(o) / 2_147_483_648f
+                    4 -> buffer.getFloat(o)
+                    else -> buffer.getShort(o) / 32768f
+                }
             }
-        } else {
-            val shorts = buffer.asShortBuffer()
-            var i = 0
-            while (i + channels <= shorts.remaining()) {
-                var sum = 0f
-                for (c in 0 until channels) sum += shorts.get(i + c) / 32768f
-                out.add(sum / channels)
-                i += channels
-            }
+            out.add(sum / channels)
+            offset += frameSize
         }
     }
 
     private fun resampleTo16k(input: FloatArray, fromRate: Int): FloatArray {
-        if (fromRate == 16_000) return input
+        if (fromRate == 16_000 || input.isEmpty()) return input
         val outSize = (input.size.toLong() * 16_000 / fromRate).toInt()
         return FloatArray(outSize) { i ->
             val pos = i.toDouble() * fromRate / 16_000
@@ -613,11 +759,249 @@ private class AudioWindowDecoder(context: Context, uri: Uri) {
         }
     }
 
-    fun release() {
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }
+    override fun release() {
         runCatching { extractor.release() }
     }
+}
+
+private class MediaCodecWindowDecoder(
+    extractor: MediaExtractor,
+    mime: String,
+    format: MediaFormat,
+) : BaseWindowDecoder(extractor, mime) {
+    private var codec: MediaCodec
+    private var pcmEncoding = 2 // ENCODING_PCM_16BIT
+    private var inputEos = false
+    private var outputEos = false
+
+    init {
+        sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        codec = try {
+            MediaCodec.createDecoderByType(mime)
+        } catch (e: Exception) {
+            throw DecodeException("كودك الصوت $mime مش مدعوم على الجهاز")
+        }
+        try {
+            codec.configure(format, null, null, 0)
+            codec.start()
+        } catch (e: Exception) {
+            runCatching { codec.release() }
+            throw DecodeException("فك الصوت $mime فشل يبدأ (${e.javaClass.simpleName})")
+        }
+    }
+
+    override fun flushDecoder() {
+        runCatching { codec.flush() }
+        inputEos = false
+        outputEos = false
+    }
+
+    override fun pump(collected: ArrayList<Float>): Boolean {
+        if (!inputEos) {
+            val inIndex = codec.dequeueInputBuffer(10_000)
+            if (inIndex >= 0) {
+                val buffer = codec.getInputBuffer(inIndex)
+                    ?: throw DecodeException("فك الصوت $mime: مفيش بافر إدخال")
+                val sampleSize = extractor.sampleSize
+                if (sampleSize > buffer.capacity()) {
+                    throw DecodeException("عينة صوت $mime أكبر من بافر فك الصوت")
+                }
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) {
+                    codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    inputEos = true
+                } else {
+                    codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
+                    extractor.advance()
+                }
+            }
+        }
+        val info = MediaCodec.BufferInfo()
+        val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+        when {
+            outIndex >= 0 -> {
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputEos = true
+                val buffer = codec.getOutputBuffer(outIndex)
+                if (buffer != null && info.size > 0) {
+                    buffer.position(info.offset)
+                    buffer.limit(info.offset + info.size)
+                    appendMonoPcm(buffer, pcmEncoding, collected)
+                }
+                codec.releaseOutputBuffer(outIndex, false)
+            }
+            outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                val format = codec.outputFormat
+                if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                }
+                if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                }
+                if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    pcmEncoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                }
+            }
+        }
+        return outputEos
+    }
+
+    override fun release() {
+        runCatching { codec.stop() }
+        runCatching { codec.release() }
+        super.release()
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class FfmpegWindowDecoder(
+    extractor: MediaExtractor,
+    mime: String,
+    format: MediaFormat,
+) : BaseWindowDecoder(extractor, mime) {
+    private var decoder: FfmpegAudioDecoder
+    private var inputEos = false
+    private var outputEos = false
+
+    init {
+        if (!FfmpegLibrary.isAvailable() || !FfmpegLibrary.supportsFormat(mime)) {
+            throw DecodeException("فك FFmpeg مش بيدعم كودك الصوت $mime")
+        }
+        sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        val csd = buildList {
+            var i = 0
+            while (format.containsKey("csd-$i")) {
+                format.getByteBuffer("csd-$i")?.let { buf ->
+                    val copy = ByteArray(buf.remaining())
+                    buf.duplicate().get(copy)
+                    add(copy)
+                }
+                i++
+            }
+        }
+        val media3Format = Format.Builder()
+            .setSampleMimeType(mime)
+            .setSampleRate(sampleRate)
+            .setChannelCount(channels)
+            .setPcmEncoding(C.ENCODING_PCM_16BIT)
+            .setInitializationData(csd)
+            .build()
+        decoder = try {
+            FfmpegAudioDecoder(media3Format)
+        } catch (e: Exception) {
+            throw DecodeException("فك FFmpeg للصوت $mime فشل يبدأ (${e.javaClass.simpleName})")
+        }
+    }
+
+    override fun flushDecoder() {
+        runCatching { decoder.flush() }
+        inputEos = false
+        outputEos = false
+    }
+
+    override fun pump(collected: ArrayList<Float>): Boolean {
+        if (!inputEos) {
+            val input = decoder.dequeueInputBuffer()
+            if (input != null) {
+                val sampleSize = extractor.sampleSize
+                if (sampleSize < 0) {
+                    input.clear()
+                    input.addFlag(C.BUFFER_FLAG_END_OF_STREAM)
+                    decoder.queueInputBuffer(input)
+                    inputEos = true
+                } else {
+                    input.ensureSpaceForWrite(sampleSize.toInt())
+                    val size = extractor.readSampleData(input.data!!, 0)
+                    if (size < 0) {
+                        input.clear()
+                        input.addFlag(C.BUFFER_FLAG_END_OF_STREAM)
+                        decoder.queueInputBuffer(input)
+                        inputEos = true
+                    } else {
+                        input.data!!.position(0)
+                        input.data!!.limit(size)
+                        input.timeUs = extractor.sampleTime
+                        decoder.queueInputBuffer(input)
+                        extractor.advance()
+                    }
+                }
+            }
+        }
+        val output = decoder.dequeueOutputBuffer()
+        if (output != null) {
+            if (output.isEndOfStream) outputEos = true
+            if (decoder.sampleRate > 0) sampleRate = decoder.sampleRate
+            if (decoder.channelCount > 0) channels = decoder.channelCount
+            val data = output.data
+            if (data != null && data.hasRemaining()) {
+                appendMonoPcm(data, 2, collected)
+            }
+            decoder.releaseOutputBuffer(output)
+        }
+        return outputEos
+    }
+
+    override fun release() {
+        runCatching { decoder.release() }
+        super.release()
+    }
+}
+
+/**
+ * Opens the best audio decoder for this video: every audio track is
+ * tried, MediaCodec first (or FFmpeg first when [preferFfmpeg]), and a
+ * failure names the exact codec and reason instead of a generic error.
+ */
+private fun openWindowDecoder(context: Context, uri: Uri, preferFfmpeg: Boolean): WindowDecoder {
+    val probe = MediaExtractor()
+    val tracks = try {
+        try {
+            probe.setDataSource(context, uri, null)
+        } catch (e: SecurityException) {
+            throw DecodeException("مفيش صلاحية وصول للفيديو ده لفك الصوت")
+        } catch (e: Exception) {
+            throw DecodeException(
+                "مش قادر أفتح الفيديو لفك الصوت (${e.javaClass.simpleName})، " +
+                    "ممكن صيغة الملف أو رابط النت مش مدعومة",
+            )
+        }
+        buildList {
+            for (i in 0 until probe.trackCount) {
+                val format = probe.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) add(i to mime)
+            }
+        }
+    } finally {
+        probe.release()
+    }
+    if (tracks.isEmpty()) throw DecodeException("الفيديو ده مفيهوش مسار صوت")
+
+    var lastError: String? = null
+    for ((trackIndex, mime) in tracks) {
+        val paths = if (preferFfmpeg) listOf("ffmpeg", "mediacodec") else listOf("mediacodec", "ffmpeg")
+        for (path in paths) {
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(context, uri, null)
+                extractor.selectTrack(trackIndex)
+                val format = extractor.getTrackFormat(trackIndex)
+                return if (path == "ffmpeg") {
+                    FfmpegWindowDecoder(extractor, mime, format)
+                } else {
+                    MediaCodecWindowDecoder(extractor, mime, format)
+                }
+            } catch (e: DecodeException) {
+                lastError = e.message
+                runCatching { extractor.release() }
+            } catch (e: Exception) {
+                lastError = "فك الصوت $mime فشل (${e.javaClass.simpleName})"
+                runCatching { extractor.release() }
+            }
+        }
+    }
+    throw DecodeException(lastError ?: "فك صوت الفيديو فشل")
 }
 
 private fun transcribeOffline(handle: Long, samples16k: FloatArray): Transcribed {

@@ -51,6 +51,7 @@ import dev.anilbeesetti.nextplayer.feature.player.state.SubtitleOptionsEvent
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberSubtitleOptionsState
 import dev.anilbeesetti.nextplayer.feature.player.state.rememberTracksState
 import dev.anilbeesetti.nextplayer.feature.player.translation.TranslationMode
+import dev.anilbeesetti.nextplayer.feature.player.translation.DeepgramKeyStore
 import dev.anilbeesetti.nextplayer.feature.player.translation.GroqKeyStore
 import dev.anilbeesetti.nextplayer.feature.player.translation.TranslationModeStore
 import kotlin.math.roundToLong
@@ -94,6 +95,8 @@ fun BoxScope.SubtitleSelectorView(
     }
     var showGroqKeyDialog by remember { mutableStateOf(false) }
     var groqKeyText by remember { mutableStateOf("") }
+    var showDeepgramKeyDialog by remember { mutableStateOf(false) }
+    var deepgramKeyText by remember { mutableStateOf("") }
 
     OverlayView(
         modifier = modifier,
@@ -144,7 +147,9 @@ fun BoxScope.SubtitleSelectorView(
                 selected = translationMode == TranslationMode.VOICE,
                 text = stringResource(R.string.sharp_translation_voice),
                 onClick = {
-                    if (GroqKeyStore.get(context).isBlank()) {
+                    if (GroqKeyStore.get(context).isBlank() &&
+                        DeepgramKeyStore.get(context).isBlank()
+                    ) {
                         groqKeyText = ""
                         showGroqKeyDialog = true
                     } else {
@@ -169,6 +174,12 @@ fun BoxScope.SubtitleSelectorView(
                     showGroqKeyDialog = true
                 },
             ) { Text(text = stringResource(R.string.sharp_groq_key)) }
+            TextButton(
+                onClick = {
+                    deepgramKeyText = DeepgramKeyStore.get(context)
+                    showDeepgramKeyDialog = true
+                },
+            ) { Text(text = stringResource(R.string.sharp_deepgram_key)) }
             Spacer(modifier = Modifier.size(16.dp))
             FilledTonalButton(
                 modifier = Modifier.fillMaxWidth(),
@@ -220,6 +231,42 @@ fun BoxScope.SubtitleSelectorView(
             },
             dismissButton = {
                 TextButton(onClick = { showGroqKeyDialog = false }) {
+                    Text(text = stringResource(R.string.sharp_cancel))
+                }
+            },
+        )
+    }
+    if (showDeepgramKeyDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeepgramKeyDialog = false },
+            title = { Text(text = stringResource(R.string.sharp_deepgram_key)) },
+            text = {
+                Column {
+                    Text(text = stringResource(R.string.sharp_deepgram_key_hint))
+                    Spacer(modifier = Modifier.size(12.dp))
+                    OutlinedTextField(
+                        value = deepgramKeyText,
+                        onValueChange = { deepgramKeyText = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        DeepgramKeyStore.set(context, deepgramKeyText)
+                        showDeepgramKeyDialog = false
+                        if (deepgramKeyText.isNotBlank()) {
+                            subtitleTracksState.switchTrack(index = -1)
+                            TranslationModeStore.set(context, TranslationMode.VOICE)
+                            onDismiss()
+                        }
+                    },
+                ) { Text(text = stringResource(R.string.sharp_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeepgramKeyDialog = false }) {
                     Text(text = stringResource(R.string.sharp_cancel))
                 }
             },
