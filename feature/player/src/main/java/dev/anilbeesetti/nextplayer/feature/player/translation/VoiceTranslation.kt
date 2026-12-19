@@ -34,7 +34,9 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioDecoder
+import androidx.media3.decoder.Decoder
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.decoder.SimpleDecoderOutputBuffer
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.common.model.DownloadConditions
@@ -803,7 +805,7 @@ private class FfmpegWindowDecoder(
     mime: String,
     format: MediaFormat,
 ) : BaseWindowDecoder(extractor, mime) {
-    private var decoder: FfmpegAudioDecoder
+    private var decoder: Decoder<DecoderInputBuffer, SimpleDecoderOutputBuffer, *>
     private var inputEos = false
     private var outputEos = false
 
@@ -832,7 +834,17 @@ private class FfmpegWindowDecoder(
             .setInitializationData(csd)
             .build()
         decoder = try {
-            FfmpegAudioDecoder(media3Format)
+            // nextlib's FfmpegAudioDecoder is package-private; instantiate
+            // it reflectively and drive it through media3's public
+            // Decoder interface.
+            val cls = Class.forName(
+                "io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioDecoder",
+            )
+            val ctor = cls.getDeclaredConstructor(Format::class.java)
+            ctor.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            ctor.newInstance(media3Format)
+                as Decoder<DecoderInputBuffer, SimpleDecoderOutputBuffer, *>
         } catch (e: Exception) {
             throw DecodeException("فك FFmpeg للصوت $mime فشل يبدأ (${e.javaClass.simpleName})")
         }
@@ -875,8 +887,12 @@ private class FfmpegWindowDecoder(
         val output = decoder.dequeueOutputBuffer()
         if (output != null) {
             if (output.isEndOfStream) outputEos = true
-            if (decoder.sampleRate > 0) sampleRate = decoder.sampleRate
-            if (decoder.channelCount > 0) channels = decoder.channelCount
+            runCatching {
+                val rate = decoder.javaClass.getMethod("getSampleRate").invoke(decoder) as Int
+                val count = decoder.javaClass.getMethod("getChannelCount").invoke(decoder) as Int
+                if (rate > 0) sampleRate = rate
+                if (count > 0) channels = count
+            }
             val data = output.data
             if (data != null && data.hasRemaining()) {
                 appendMonoPcm(data, 2, collected)
