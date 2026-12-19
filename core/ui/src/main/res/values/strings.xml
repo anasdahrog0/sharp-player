@@ -77,8 +77,8 @@
     <string name="sharp_translation_voice_offline">ترجمة صوت الفيديو بدون إنترنت (موديل أقوى على الجهاز)</string>
     <string name="sharp_groq_key">مفتاح Groq المجاني</string>
     <string name="sharp_groq_key_hint">الصق المفتاح اللي بيبدأ بـ gsk_ من console.groq.com/keys</string>
-    <string name="sharp_deepgram_key">مفتاح Deepgram البديل (رصيد مجاني)</string>
-    <string name="sharp_deepgram_key_hint">الصق مفتاح Deepgram من console.deepgram.com، ولو موجود هيتستخدم بدل Groq</string>
+    <string name="sharp_deepgram_key">مفتاح Deepgram المجاني</string>
+    <string name="sharp_deepgram_key_hint">الصق مفتاح Deepgram من console.deepgram.com، رصيد مجاني عند التسجيل من غير كارت</string>
     <string name="sharp_save">حفظ وتشغيل</string>
     <string name="sharp_cancel">إلغاء</string>
     <string name="settings">Settings</string>

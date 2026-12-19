@@ -7,11 +7,14 @@ import android.media.MediaFormat
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,32 +65,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import javax.net.ssl.SSLException
-import org.json.JSONArray
 import org.json.JSONObject
 
 private const val PREFS = "sharp_player_translation"
-private const val KEY_GROQ = "groq_api_key"
 private const val WINDOW_MS = 20_000L
 private const val MAX_AHEAD_MS = 60_000L
-
-/** User-supplied free Groq API key, stored only in the app's private prefs. */
-object GroqKeyStore {
-    // Bumped on every save so the overlay restarts the engine with the new
-    // key even when the mode itself did not change (e.g. replacing a bad key
-    // while voice mode was already selected).
-    var version by mutableStateOf(0)
-        private set
-
-    fun get(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_GROQ, "").orEmpty().filterNot { it.isWhitespace() }
-
-    fun set(context: Context, key: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_GROQ, key.filterNot { it.isWhitespace() }).apply()
-        version++
-    }
-}
 
 /** User-supplied Deepgram API key (alternative online provider). */
 object DeepgramKeyStore {
@@ -134,9 +116,9 @@ private data class Transcribed(
 
 /**
  * Sharp Player voice translation: audio windows from the playing video are
- * sent to Groq's Whisper large-v3 (strong online model, language auto-detect),
- * the transcript segments are translated to Arabic by a strong online LLM on
- * the same key (falling back to the existing online translator), and shown
+ * sent to Deepgram Nova-3 (strong online model, language auto-detect),
+ * the transcript segments are translated to Arabic by the online
+ * translator, and shown
  * synced to playback. No subtitle file is involved.
  */
 @Composable
@@ -162,29 +144,30 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
         uri = player.currentMediaItem?.localConfiguration?.uri
         onDispose { player.removeListener(listener) }
     }
-    val keyVersion = GroqKeyStore.version * 1000 + DeepgramKeyStore.version
+    val keyVersion = DeepgramKeyStore.version
     var errorNote by remember(uri, mode, keyVersion) { mutableStateOf("") }
     var cues by remember(uri, mode, keyVersion) { mutableStateOf<List<VoiceCue>>(emptyList()) }
     var shown by remember(uri, mode, keyVersion) { mutableStateOf("") }
     var hasShownCue by remember(uri, mode, keyVersion) { mutableStateOf(false) }
+    var progress by remember(uri, mode, keyVersion) { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(uri, mode, keyVersion) {
         val currentUri = uri ?: return@LaunchedEffect
-        val groqKey = GroqKeyStore.get(context)
         val deepgramKey = DeepgramKeyStore.get(context)
-        if (mode == TranslationMode.VOICE && groqKey.isBlank() && deepgramKey.isBlank()) {
-            errorNote = "حط مفتاح Groq أو Deepgram المجاني من زرار الترجمة"
+        if (mode == TranslationMode.VOICE && deepgramKey.isBlank()) {
+            errorNote = "حط مفتاح Deepgram المجاني من زرار الترجمة"
             delay(12_000)
             errorNote = ""
             return@LaunchedEffect
         }
         withContext(Dispatchers.IO) {
-            runVoiceEngine(context, player, currentUri, groqKey, deepgramKey, offline = mode == TranslationMode.VOICE_OFFLINE,
+            runVoiceEngine(context, player, currentUri, deepgramKey, offline = mode == TranslationMode.VOICE_OFFLINE,
                 onError = { msg ->
                     errorNote = msg
                 },
                 onCues = { new -> cues = (cues + new).takeLast(60) },
                 onReset = { cues = emptyList() },
+                onProgress = { pct -> progress = pct },
             )
         }
     }
@@ -213,18 +196,33 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
         // appears (covers the offline model download too), then it is gone
         // and only the Arabic translation shows.
         if (!hasShownCue && errorNote.isBlank()) {
+            val pct = progress
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(top = 56.dp, start = 16.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50))
-                    .padding(8.dp),
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(22.dp),
-                    color = Color.White,
-                    strokeWidth = 3.dp,
-                )
+                if (pct != null) {
+                    // Real percentage: model-download bytes, first audio
+                    // window collected, or upload bytes sent.
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "$pct%", color = Color.White, fontSize = 13.sp)
+                        LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            modifier = Modifier.width(110.dp).padding(top = 4.dp),
+                            color = Color.White,
+                            trackColor = Color.White.copy(alpha = 0.3f),
+                        )
+                    }
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        color = Color.White,
+                        strokeWidth = 3.dp,
+                    )
+                }
             }
         }
         if (errorNote.isNotBlank()) {
@@ -261,31 +259,31 @@ private suspend fun runVoiceEngine(
     context: Context,
     player: Player,
     uri: Uri,
-    groqKey: String,
     deepgramKey: String,
     offline: Boolean,
     onError: (String) -> Unit,
     onCues: (List<VoiceCue>) -> Unit,
     onReset: () -> Unit,
+    onProgress: (Int?) -> Unit,
 ) = coroutineScope {
     if (offline) {
         // One-time ML Kit model downloads (en/fr/pt -> Arabic) run alongside
         // the whisper model download/transcription instead of blocking it.
         launch(Dispatchers.IO) { OfflineNeuralTranslator.preDownload() }
     }
-    runVoiceEngineInner(context, player, uri, groqKey, deepgramKey, offline, onError, onCues, onReset)
+    runVoiceEngineInner(context, player, uri, deepgramKey, offline, onError, onCues, onReset, onProgress)
 }
 
 private suspend fun runVoiceEngineInner(
     context: Context,
     player: Player,
     uri: Uri,
-    groqKey: String,
     deepgramKey: String,
     offline: Boolean,
     onError: (String) -> Unit,
     onCues: (List<VoiceCue>) -> Unit,
     onReset: () -> Unit,
+    onProgress: (Int?) -> Unit,
 ) {
     var decoder: WindowDecoder? = null
     var preferFfmpeg = false
@@ -295,7 +293,7 @@ private suspend fun runVoiceEngineInner(
     var lastPosAt = 0L
     try {
         if (offline) {
-            val model = ensureWhisperModel(context) ?: run {
+            val model = ensureWhisperModel(context, onProgress) ?: run {
                 onError("موديل الصوت محتاج تنزيل مرة واحدة وانت متصل بالنت")
                 return
             }
@@ -341,7 +339,7 @@ private suspend fun runVoiceEngineInner(
             // First window is short in both modes so the first translation
             // appears after ~8 s of audio instead of waiting for 20 s.
             val windowMs = if (offline || firstWindow) 8_000L else WINDOW_MS
-            val window = runCatching { dec.readWindow(windowMs) }.getOrElse { e ->
+            val window = runCatching { dec.readWindow(windowMs) { pct -> if (firstWindow) onProgress(pct) } }.getOrElse { e ->
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 decoder?.release()
                 decoder = null
@@ -366,7 +364,7 @@ private suspend fun runVoiceEngineInner(
                 if (offline) {
                     transcribeOffline(whisperHandle, samples16k)
                 } else {
-                    Transcribed(null, transcribeOnline(groqKey, deepgramKey, samples16k))
+                    Transcribed(null, transcribeOnline(deepgramKey, samples16k) { pct -> if (firstWindow) onProgress(pct) })
                 }
             }
             val transcribed = result.getOrElse { e ->
@@ -384,8 +382,9 @@ private suspend fun runVoiceEngineInner(
                     )
                 }
             } else {
-                translateSegments(context, groqKey, segments.map { it.third })
+                segments.map { translateCue(context, it.third, TranslationMode.ONLINE) }
             }
+            onProgress(null)
             onCues(
                 segments.mapIndexed { i, (s, e, _) ->
                     VoiceCue(startMs + s, startMs + e, arabic.getOrElse(i) { "" })
@@ -431,6 +430,7 @@ private fun postBytes(
     headers: Map<String, String>,
     contentType: String,
     body: ByteArray,
+    onProgress: (Int?) -> Unit = {},
 ): Pair<Int, String> {
     val connection = URL(url).openConnection() as HttpURLConnection
     try {
@@ -443,7 +443,16 @@ private fun postBytes(
         connection.setRequestProperty("Accept", "application/json")
         connection.setRequestProperty("User-Agent", "SharpPlayer/1.0 (Android)")
         headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
-        connection.outputStream.use { it.write(body) }
+        connection.outputStream.use { out ->
+            var sent = 0
+            while (sent < body.size) {
+                val chunk = minOf(16 * 1024, body.size - sent)
+                out.write(body, sent, chunk)
+                sent += chunk
+                onProgress(sent * 100 / body.size)
+            }
+            out.flush()
+        }
         val code = connection.responseCode
         val text = (if (code in 200..299) connection.inputStream else connection.errorStream)
             ?.bufferedReader()?.use { it.readText() }.orEmpty()
@@ -465,22 +474,18 @@ private fun providerError(provider: String, code: Int, body: String): ProviderEx
 }
 
 /**
- * Online transcription: Deepgram Nova-3 when its key is set, otherwise
- * Groq Whisper large-v3. One retry on transient network/server failures.
+ * Online transcription with Deepgram Nova-3 (the primary online model).
+ * One retry on transient network/server failures.
  */
 private fun transcribeOnline(
-    groqKey: String,
     deepgramKey: String,
     samples16k: FloatArray,
+    onProgress: (Int?) -> Unit = {},
 ): List<Triple<Long, Long, String>> {
     var lastError: Exception? = null
     repeat(2) { attempt ->
         try {
-            return if (deepgramKey.isNotBlank()) {
-                transcribeDeepgram(deepgramKey, samples16k)
-            } else {
-                transcribeGroq(groqKey, samples16k)
-            }
+            return transcribeDeepgram(deepgramKey, samples16k, onProgress)
         } catch (e: Exception) {
             lastError = e
             val transient = e is SocketTimeoutException || e is IOException ||
@@ -492,66 +497,23 @@ private fun transcribeOnline(
     throw lastError ?: IllegalStateException("transcription failed")
 }
 
-/** Groq Whisper large-v3, language auto-detect; (startMs, endMs, text) segments. */
-private fun transcribeGroq(key: String, samples16k: FloatArray): List<Triple<Long, Long, String>> {
-    val wav = encodeWav16k(samples16k)
-    val boundary = "SharpPlayerBoundary${System.nanoTime()}"
-    val body = ByteArrayOutputStream().apply {
-        fun field(name: String, value: String) {
-            write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n".toByteArray())
-        }
-        field("model", "whisper-large-v3")
-        field("response_format", "verbose_json")
-        field("temperature", "0")
-        write(
-            ("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; " +
-                "filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n").toByteArray(),
-        )
-        write(wav)
-        write("\r\n--$boundary--\r\n".toByteArray())
-    }.toByteArray()
-    val (code, text) = postBytes(
-        "https://api.groq.com/openai/v1/audio/transcriptions",
-        mapOf("Authorization" to "Bearer $key"),
-        "multipart/form-data; boundary=$boundary",
-        body,
-    )
-    if (code !in 200..299) throw providerError("Groq", code, text)
-    val json = JSONObject(text)
-    val segments = json.optJSONArray("segments")
-    if (segments == null || segments.length() == 0) {
-        val transcript = json.optString("text").trim()
-        return if (transcript.isEmpty()) emptyList() else listOf(Triple(0L, WINDOW_MS, transcript))
-    }
-    return buildList {
-        for (i in 0 until segments.length()) {
-            val seg = segments.getJSONObject(i)
-            val segText = seg.optString("text").trim()
-            if (segText.isNotEmpty()) {
-                add(
-                    Triple(
-                        (seg.optDouble("start", 0.0) * 1000).toLong(),
-                        (seg.optDouble("end", 0.0) * 1000).toLong(),
-                        segText,
-                    ),
-                )
-            }
-        }
-    }
-}
-
 /**
  * Deepgram Nova-3 pre-recorded API (developers.deepgram.com/docs/pre-recorded-audio):
  * POST /v1/listen with Authorization: Token, raw WAV body, language=multi
  * for auto-detection across languages, utterances for timed segments.
  */
-private fun transcribeDeepgram(key: String, samples16k: FloatArray): List<Triple<Long, Long, String>> {
+private fun transcribeDeepgram(
+    key: String,
+    samples16k: FloatArray,
+    onProgress: (Int?) -> Unit = {},
+): List<Triple<Long, Long, String>> {
     val wav = encodeWav16k(samples16k)
     val (code, text) = postBytes(
         "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&utterances=true",
         mapOf("Authorization" to "Token $key"),
         "audio/wav",
         wav,
+        onProgress,
     )
     if (code !in 200..299) throw providerError("Deepgram", code, text)
     val results = JSONObject(text).optJSONObject("results")
@@ -579,55 +541,6 @@ private fun transcribeDeepgram(key: String, samples16k: FloatArray): List<Triple
     return if (transcript.isEmpty()) emptyList() else listOf(Triple(0L, WINDOW_MS, transcript))
 }
 
-/** Translates segment lines to Arabic with a strong LLM on the same Groq key. */
-private fun translateSegments(context: Context, key: String, lines: List<String>): List<String> {
-    if (key.isBlank()) {
-        // Deepgram-only setup: translate with the free online translator.
-        return lines.map { translateCue(context, it, TranslationMode.ONLINE) }
-    }
-    val numbered = lines.mapIndexed { i, l -> "${i + 1}. $l" }.joinToString("\n")
-    val llm = runCatching {
-        val payload = JSONObject()
-            .put("model", "openai/gpt-oss-120b")
-            .put("temperature", 0.2)
-            .put(
-                "messages",
-                JSONArray()
-                    .put(
-                        JSONObject().put("role", "system").put(
-                            "content",
-                            "You translate video speech into natural Arabic subtitles. " +
-                                "Reply with exactly the same numbered lines, Arabic only, " +
-                                "no explanations.",
-                        ),
-                    )
-                    .put(JSONObject().put("role", "user").put("content", numbered)),
-            )
-        val connection = URL("https://api.groq.com/openai/v1/chat/completions")
-            .openConnection() as HttpURLConnection
-        connection.requestMethod = "POST"
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 60_000
-        connection.doOutput = true
-        connection.setRequestProperty("Authorization", "Bearer $key")
-        connection.setRequestProperty("Content-Type", "application/json")
-        connection.outputStream.use { it.write(payload.toString().toByteArray()) }
-        if (connection.responseCode !in 200..299) error("LLM HTTP ${connection.responseCode}")
-        val body = connection.inputStream.bufferedReader().use { it.readText() }
-        JSONObject(body).getJSONArray("choices").getJSONObject(0)
-            .getJSONObject("message").getString("content")
-    }.getOrNull()
-    if (llm != null) {
-        val parsed = mutableMapOf<Int, String>()
-        llm.lineSequence().forEach { line ->
-            val m = Regex("""^\s*(\d+)[.)]\s*(.+)$""").find(line)
-            if (m != null) parsed[m.groupValues[1].toInt() - 1] = m.groupValues[2].trim()
-        }
-        if (parsed.size == lines.size) return lines.indices.map { parsed[it].orEmpty() }
-    }
-    return lines.map { translateCue(context, it, TranslationMode.ONLINE) }
-}
-
 private fun encodeWav16k(samples: FloatArray): ByteArray {
     val dataSize = samples.size * 2
     val out = ByteArrayOutputStream(44 + dataSize)
@@ -652,7 +565,7 @@ private fun encodeWav16k(samples: FloatArray): ByteArray {
 private interface WindowDecoder {
     val nextWindowStartMs: Long
     fun seekTo(positionMs: Long)
-    fun readWindow(durationMs: Long): Pair<Long, FloatArray>?
+    fun readWindow(durationMs: Long, onProgress: (Int) -> Unit = {}): Pair<Long, FloatArray>?
     fun release()
 }
 
@@ -680,7 +593,7 @@ private abstract class BaseWindowDecoder(
         nextWindowStartMs = pendingStartMs
     }
 
-    override fun readWindow(durationMs: Long): Pair<Long, FloatArray>? {
+    override fun readWindow(durationMs: Long, onProgress: (Int) -> Unit): Pair<Long, FloatArray>? {
         val needed = (sampleRate * durationMs / 1000).toInt().coerceAtLeast(1)
         val collected = ArrayList<Float>(needed + sampleRate)
         pending.forEach { collected.add(it) }
@@ -694,6 +607,7 @@ private abstract class BaseWindowDecoder(
             if (collected.size != lastSize) {
                 lastSize = collected.size
                 lastProgressAt = System.currentTimeMillis()
+                onProgress((collected.size * 100 / needed).coerceIn(0, 100))
             } else if (System.currentTimeMillis() - lastProgressAt > 12_000) {
                 throw DecodeException("فك صوت الفيديو وقف ومبيتقدمش ($mime)")
             }
@@ -1029,7 +943,7 @@ private const val WHISPER_MODEL_FILE = "ggml-base-q5_1.bin"
 private const val WHISPER_MODEL_MIN_BYTES = 55_000_000L
 
 /** Downloads the multilingual whisper base q5_1 model (~60 MB) once. */
-private fun ensureWhisperModel(context: Context): File? {
+private fun ensureWhisperModel(context: Context, onProgress: (Int?) -> Unit = {}): File? {
     // Migration: the old tiny model is no longer used; reclaim its space.
     File(context.filesDir, "ggml-tiny-q5_1.bin").delete()
     File(context.filesDir, "ggml-tiny-q5_1.bin.tmp").delete()
@@ -1057,6 +971,9 @@ private fun ensureWhisperModel(context: Context): File? {
                         if (read < 0) break
                         output.write(buffer, 0, read)
                         done += read
+                        if (total > 0) {
+                            onProgress((done * 100 / total).toInt().coerceIn(0, 100))
+                        }
                     }
                 }
             }
