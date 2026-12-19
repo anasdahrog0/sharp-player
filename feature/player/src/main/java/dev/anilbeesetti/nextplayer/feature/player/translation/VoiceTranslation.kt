@@ -9,9 +9,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,7 +38,10 @@ import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -59,13 +65,20 @@ private const val MAX_AHEAD_MS = 60_000L
 
 /** User-supplied free Groq API key, stored only in the app's private prefs. */
 object GroqKeyStore {
+    // Bumped on every save so the overlay restarts the engine with the new
+    // key even when the mode itself did not change (e.g. replacing a bad key
+    // while voice mode was already selected).
+    var version by mutableStateOf(0)
+        private set
+
     fun get(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_GROQ, "").orEmpty().trim()
+            .getString(KEY_GROQ, "").orEmpty().filterNot { it.isWhitespace() }
 
     fun set(context: Context, key: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_GROQ, key.trim()).apply()
+            .edit().putString(KEY_GROQ, key.filterNot { it.isWhitespace() }).apply()
+        version++
     }
 }
 
@@ -98,19 +111,34 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
     val mode = TranslationModeStore.mode
     if (mode != TranslationMode.VOICE && mode != TranslationMode.VOICE_OFFLINE) return
 
-    val uri = player.currentMediaItem?.localConfiguration?.uri
-    // No fixed status text on the video (user request): only a brief,
-    // self-clearing error note, and the Arabic translation itself.
-    var errorNote by remember(uri, mode) { mutableStateOf("") }
-    var cues by remember(uri, mode) { mutableStateOf<List<VoiceCue>>(emptyList()) }
-    var shown by remember(uri, mode) { mutableStateOf("") }
+    // currentMediaItem is not snapshot state: track it with a listener so
+    // the engine starts even if the overlay composed before the media was
+    // set, and restarts on the next video in a playlist.
+    var uri by remember(player) {
+        mutableStateOf(player.currentMediaItem?.localConfiguration?.uri)
+    }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                uri = mediaItem?.localConfiguration?.uri
+            }
+        }
+        player.addListener(listener)
+        uri = player.currentMediaItem?.localConfiguration?.uri
+        onDispose { player.removeListener(listener) }
+    }
+    val keyVersion = GroqKeyStore.version
+    var errorNote by remember(uri, mode, keyVersion) { mutableStateOf("") }
+    var cues by remember(uri, mode, keyVersion) { mutableStateOf<List<VoiceCue>>(emptyList()) }
+    var shown by remember(uri, mode, keyVersion) { mutableStateOf("") }
+    var hasShownCue by remember(uri, mode, keyVersion) { mutableStateOf(false) }
 
-    LaunchedEffect(uri, mode) {
+    LaunchedEffect(uri, mode, keyVersion) {
         if (uri == null) return@LaunchedEffect
         val key = GroqKeyStore.get(context)
         if (mode == TranslationMode.VOICE && key.isBlank()) {
             errorNote = "حط مفتاح Groq المجاني من زرار الترجمة"
-            delay(5_000)
+            delay(12_000)
             errorNote = ""
             return@LaunchedEffect
         }
@@ -125,25 +153,44 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
         }
     }
 
-    // Auto-clear the transient error note.
+    // Auto-clear the error note, but keep it long enough to actually read.
     LaunchedEffect(errorNote) {
         if (errorNote.isNotBlank()) {
-            delay(5_000)
+            delay(12_000)
             errorNote = ""
         }
     }
 
-    LaunchedEffect(uri, mode) {
+    LaunchedEffect(uri, mode, keyVersion) {
         while (isActive) {
             val pos = player.currentPosition
             // On-device transcription can lag playback; keep a cue visible
             // for a while after its end instead of dropping it unseen.
             shown = cues.lastOrNull { pos >= it.startMs - 500 && pos <= it.endMs + 15_000 }?.text.orEmpty()
+            if (shown.isNotBlank()) hasShownCue = true
             delay(200)
         }
     }
 
     Box(modifier.fillMaxSize()) {
+        // Small loading spinner on the side until the first translation
+        // appears (covers the offline model download too), then it is gone
+        // and only the Arabic translation shows.
+        if (!hasShownCue && errorNote.isBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(top = 56.dp, start = 16.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50))
+                    .padding(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    color = Color.White,
+                    strokeWidth = 3.dp,
+                )
+            }
+        }
         if (errorNote.isNotBlank()) {
             Text(
                 text = errorNote,
@@ -203,6 +250,7 @@ private suspend fun runVoiceEngineInner(
     onReset: () -> Unit,
 ) {
     var decoder: AudioWindowDecoder? = null
+    var firstWindow = true
     var whisperHandle = 0L
     var lastPos = -1L
     var lastPosAt = 0L
@@ -243,7 +291,17 @@ private suspend fun runVoiceEngineInner(
                 delay(2_000)
                 continue
             }
-            val window = dec.readWindow(if (offline) 8_000L else WINDOW_MS) ?: run {
+            // First window is short in both modes so the first translation
+            // appears after ~8 s of audio instead of waiting for 20 s.
+            val windowMs = if (offline || firstWindow) 8_000L else WINDOW_MS
+            val window = runCatching { dec.readWindow(windowMs) }.getOrElse { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                onError("مشكلة في فك صوت الفيديو، جرّب فيديو تاني")
+                decoder?.release()
+                decoder = null
+                delay(5_000)
+                continue
+            } ?: run {
                 delay(3_000)
                 continue
             }
@@ -257,21 +315,13 @@ private suspend fun runVoiceEngineInner(
                 }
             }
             val transcribed = result.getOrElse { e ->
-                onError(
-                    when {
-                        offline -> "مشكلة في موديل الصوت على الجهاز"
-                        e.message?.contains("401") == true ->
-                            "مفتاح Groq غير صالح، غيّره من زرار الترجمة"
-                        e.message?.contains("429") == true ->
-                            "وصلت لحد الاستخدام المجاني مؤقتاً"
-                        else -> "مشكلة في الاتصال بالموديل"
-                    },
-                )
+                onError(describeVoiceError(e, offline))
                 delay(if (e.message?.contains("429") == true) 30_000 else 5_000)
                 null
             } ?: continue
             val segments = transcribed.segments
             if (segments.isEmpty()) continue
+            firstWindow = false
             val arabic = if (offline) {
                 segments.map {
                     OfflineNeuralTranslator.translateToArabic(
@@ -289,10 +339,28 @@ private suspend fun runVoiceEngineInner(
         }
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
-        onError("ترجمة الصوت وقفت: ${e.message?.take(60) ?: "خطأ غير معروف"}")
+        onError(describeVoiceError(e, offline))
     } finally {
         if (whisperHandle != 0L) WhisperNative.nativeFree(whisperHandle)
         decoder?.release()
+    }
+}
+
+/** Clear Arabic reason for a voice-translation failure. */
+private fun describeVoiceError(e: Throwable, offline: Boolean): String {
+    val msg = e.message.orEmpty()
+    return when {
+        msg.contains("no audio track") -> "الفيديو ده مفيهوش مسار صوت"
+        e is UnknownHostException || e is ConnectException ->
+            "مفيش نت، اتأكد من الاتصال وجرّب تاني"
+        e is SocketTimeoutException -> "النت بطيء والموديل ما ردش، جرّب تاني"
+        msg.contains("401") || msg.contains("403") ->
+            "مفتاح Groq غير صالح، غيّره من زرار الترجمة"
+        msg.contains("429") -> "وصلت لحد الاستخدام المجاني مؤقتاً، استنى شوية"
+        offline -> "مشكلة في موديل الصوت على الجهاز"
+        msg.contains("HTTP 4") -> "الموديل رفض الطلب، اتأكد من مفتاح Groq"
+        msg.contains("HTTP 5") -> "خدمة الترجمة واقعة مؤقتاً، جرّب بعد شوية"
+        else -> "مشكلة في فك صوت الفيديو أو الاتصال بالموديل"
     }
 }
 
@@ -446,8 +514,9 @@ private class AudioWindowDecoder(context: Context, uri: Uri) {
         extractor.seekTo(positionMs * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
         codec?.flush()
         pending = FloatArray(0)
-        pendingStartMs = positionMs
-        nextWindowStartMs = positionMs
+        val landedMs = extractor.sampleTime / 1000
+        pendingStartMs = if (landedMs >= 0) landedMs else positionMs
+        nextWindowStartMs = pendingStartMs
         inputEos = false
         outputEos = false
     }
