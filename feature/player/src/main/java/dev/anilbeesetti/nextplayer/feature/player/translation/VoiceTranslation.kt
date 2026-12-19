@@ -134,7 +134,7 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
     var hasShownCue by remember(uri, mode, keyVersion) { mutableStateOf(false) }
 
     LaunchedEffect(uri, mode, keyVersion) {
-        if (uri == null) return@LaunchedEffect
+        val currentUri = uri ?: return@LaunchedEffect
         val key = GroqKeyStore.get(context)
         if (mode == TranslationMode.VOICE && key.isBlank()) {
             errorNote = "حط مفتاح Groq المجاني من زرار الترجمة"
@@ -143,7 +143,7 @@ fun VoiceTranslationOverlay(player: Player, modifier: Modifier = Modifier) {
             return@LaunchedEffect
         }
         withContext(Dispatchers.IO) {
-            runVoiceEngine(context, player, uri, key, offline = mode == TranslationMode.VOICE_OFFLINE,
+            runVoiceEngine(context, player, currentUri, key, offline = mode == TranslationMode.VOICE_OFFLINE,
                 onError = { msg ->
                     errorNote = msg
                 },
