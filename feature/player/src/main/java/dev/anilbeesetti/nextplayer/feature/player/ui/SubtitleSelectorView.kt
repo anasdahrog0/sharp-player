@@ -78,6 +78,20 @@ fun BoxScope.SubtitleSelectorView(
     )
     val context = LocalContext.current
     remember { TranslationModeStore.init(context) }
+    // One unified selection for the whole menu: a written subtitle track,
+    // translation off, or a voice-translation mode. Exactly one row is
+    // checked at a time; the old separate "disable" row for text tracks
+    // showed a second check next to the active translation mode.
+    val translationMode = TranslationModeStore.mode
+    val voiceTranslationActive = translationMode == TranslationMode.VOICE ||
+        translationMode == TranslationMode.VOICE_OFFLINE
+    LaunchedEffect(voiceTranslationActive, subtitleTracksState.tracks) {
+        // A text track the player auto-selected must not stay on (or appear
+        // selected) while voice translation is the active choice.
+        if (voiceTranslationActive && subtitleTracksState.tracks.any { it.isSelected }) {
+            subtitleTracksState.switchTrack(index = -1)
+        }
+    }
     var showGroqKeyDialog by remember { mutableStateOf(false) }
     var groqKeyText by remember { mutableStateOf("") }
 
@@ -95,25 +109,18 @@ fun BoxScope.SubtitleSelectorView(
         ) {
             subtitleTracksState.tracks.forEachIndexed { index, track ->
                 RadioButtonRow(
-                    selected = track.isSelected,
+                    selected = track.isSelected && !voiceTranslationActive,
                     text = track.mediaTrackGroup.getName(
                         C.TRACK_TYPE_TEXT,
                         index = index,
                     ),
                     onClick = {
+                        TranslationModeStore.set(context, TranslationMode.OFF)
                         subtitleTracksState.switchTrack(index = index)
                         onDismiss()
                     },
                 )
             }
-            RadioButtonRow(
-                selected = subtitleTracksState.tracks.none { it.isSelected },
-                text = stringResource(R.string.disable),
-                onClick = {
-                    subtitleTracksState.switchTrack(index = -1)
-                    onDismiss()
-                },
-            )
             Spacer(modifier = Modifier.size(16.dp))
             HorizontalDivider()
             Spacer(modifier = Modifier.size(16.dp))
@@ -122,12 +129,14 @@ fun BoxScope.SubtitleSelectorView(
                 style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
-            val translationMode = TranslationModeStore.mode
             RadioButtonRow(
-                selected = translationMode == TranslationMode.OFF,
-                text = stringResource(R.string.sharp_translation_off),
+                // The single "off" choice: no text track and no translation.
+                selected = translationMode == TranslationMode.OFF &&
+                    subtitleTracksState.tracks.none { it.isSelected },
+                text = stringResource(R.string.disable),
                 onClick = {
                     TranslationModeStore.set(context, TranslationMode.OFF)
+                    subtitleTracksState.switchTrack(index = -1)
                     onDismiss()
                 },
             )
@@ -139,6 +148,7 @@ fun BoxScope.SubtitleSelectorView(
                         groqKeyText = ""
                         showGroqKeyDialog = true
                     } else {
+                        subtitleTracksState.switchTrack(index = -1)
                         TranslationModeStore.set(context, TranslationMode.VOICE)
                         onDismiss()
                     }
@@ -148,6 +158,7 @@ fun BoxScope.SubtitleSelectorView(
                 selected = translationMode == TranslationMode.VOICE_OFFLINE,
                 text = stringResource(R.string.sharp_translation_voice_offline),
                 onClick = {
+                    subtitleTracksState.switchTrack(index = -1)
                     TranslationModeStore.set(context, TranslationMode.VOICE_OFFLINE)
                     onDismiss()
                 },
@@ -200,6 +211,7 @@ fun BoxScope.SubtitleSelectorView(
                         GroqKeyStore.set(context, groqKeyText)
                         showGroqKeyDialog = false
                         if (groqKeyText.isNotBlank()) {
+                            subtitleTracksState.switchTrack(index = -1)
                             TranslationModeStore.set(context, TranslationMode.VOICE)
                             onDismiss()
                         }
