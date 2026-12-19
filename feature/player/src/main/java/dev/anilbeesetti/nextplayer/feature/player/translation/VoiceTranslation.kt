@@ -897,7 +897,7 @@ private class FfmpegWindowDecoder(
             if (data != null && data.hasRemaining()) {
                 appendMonoPcm(data, 2, collected)
             }
-            decoder.releaseOutputBuffer(output)
+            output.release()
         }
         return outputEos
     }
